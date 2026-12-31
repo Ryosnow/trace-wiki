@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseFrontmatter, stringifyFrontmatter } from '../src/wiki/frontmatter.ts';
-import { validatePageData, validatePagePath, pagePathForId, slugify } from '../src/wiki/schema.ts';
+import { validatePageData, validatePagePath, pagePathForId, slugify, SLUG_RE } from '../src/wiki/schema.ts';
+import { sha256Hex } from '../src/util/ids.ts';
 import { evaluateFreshness, computeReviewAfter } from '../src/wiki/lifecycle.ts';
 
 function basePage(overrides: Record<string, any> = {}): any {
@@ -135,7 +136,24 @@ test('schema rejects layer/type/path/source/auth violations', () => {
   assert.equal(goodPath, 'wiki/memory/pitfalls/sqlite-busy-retry.md');
   assert.deepEqual(validatePagePath(basePage(), goodPath), []);
   assert.equal(slugify('选择 SQLite WAL 与 锁'), 'sqlite-wal');
-  assert.equal(slugify('!!!'), 'note-item');
+  assert.equal(slugify('SQLite WAL'), 'sqlite-wal');
+  assert.equal(slugify('!!!'), `note-${sha256Hex('!!!').slice(0, 8)}`);
+});
+
+test('slugify keeps ASCII page ids and hashes non-ASCII titles', () => {
+  assert.equal(slugify('选择 SQLite WAL 与 锁'), 'sqlite-wal');
+  assert.equal(slugify('SQLite'), 'sqlite-note');
+  const danxia = slugify('丹霞山一日游', 'guide');
+  const nanao = slugify('南澳岛骑行', 'guide');
+  assert.equal(danxia, slugify('丹霞山一日游', 'guide'));
+  assert.notEqual(danxia, nanao);
+  assert.notEqual(danxia, 'guide-item');
+  assert.match(danxia, /^guide-[a-f0-9]{8}$/);
+  assert.match(slugify('丹霞山', 'session-handoff'), /^session-handoff-[a-f0-9]{8}$/);
+  for (const slug of [danxia, nanao, slugify('!!!'), slugify('选择 SQLite WAL 与 锁')]) {
+    assert.ok(SLUG_RE.test(slug));
+    assert.ok(slug.length <= 80);
+  }
 });
 
 test('frontmatter rejects malformed or unterminated documents', () => {

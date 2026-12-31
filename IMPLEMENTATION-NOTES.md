@@ -36,7 +36,7 @@
 
 ## 相对设计的取舍与小矛盾
 
-1. **slug 词数**：设计 §5.4 要求 2–8 个 ASCII 小写词，但 §5.3 示例包含 `entity:sqlite`（单词）。实现放宽为 1–8 个 kebab-case 词（最长 80），以兼容示例页 ID。
+1. **slug 词数**：设计 §5.4 要求 2–8 个 ASCII 小写词，但 §5.3 示例包含 `entity:sqlite`（单词）。实现放宽为 1–8 个 kebab-case 词（最长 80），以兼容示例页 ID。含 ASCII 词的标题行为不变（`SQLite WAL` / `选择 SQLite WAL 与 锁` → `sqlite-wal`；单个 ASCII 词补 `-note`）。去掉非 ASCII 后没有 `[a-z0-9]` 词时（典型是中文标题），slug 为 `<fallbackPrefix>-<sha256(原文) 前 8 位>`，仍匹配 `^[a-z0-9]+(?:-[a-z0-9]+){0,7}$`，避免全部落成 `<type>-item`。`ingest` 的自动 slug 若已被**另一篇**文档占用，则追加该文档 sha256 前 6 位另建页面，不覆盖；同一内容 hash 再次导入仍用原页面。显式 `--slug` 继续按该 id 更新。
 2. **无 project 的 manual memory**：memory 默认 project scope，但 `remember` 未提供 `--project/--project-id` 时没有稳定 `project_id`；实现选择 `scope=global`、`project_id=null`，避免伪造项目身份；提供 project 时解析已有 alias 的 project_id 或由 `prj_`+hash(alias) 派生。
 3. **`policy.mode` 非 review 值**：允许通过 `config set policy.mode guarded-auto|auto` 写入并显示，但 MVP 执行器仍按 review 处理（所有 proposal 需人工 approval），不会静默自动应用；后续实现时可直接接入现有 policy evaluation。
 4. **proposal 冲突后的重生成**：base hash 冲突时保留 pending proposal 并返回 `BASE_CONTENT_CHANGED`；MVP 未实现自动 `proposal_revision+1` 重新查重/生成，需要人工修改/拒绝或重新触发本次操作。
@@ -86,7 +86,7 @@
 ### M4 MCP / 安装 / 隐私
 - MCP 使用 newline-delimited JSON-RPC（MCP stdio 标准格式），支持 initialize/ping/tools/list/tools/call；未实现 resources/prompts/采样等其它 MCP 能力，也未做协议版本协商拒绝。
 - MCP `wiki_source` 默认关闭；开启后返回 normalized event 文本（已脱敏），不读取 blob 全文（只给 preview），不返回 raw。`--projects` 白名单与 `privacy.denylist_workspaces` 在 search/recall/context 候选过滤阶段和 get/source 响应前统一校验，`wiki_status` 仍返回全局计数元数据（不含页面正文）。
-- `install` 只写入三个客户端的 MCP 配置与 `install-manifest.json`（含备份到 `.tracewiki/backups/install/`）；未复制固定版本 runtime、未安装 skill/plugin、未安装 launchd/systemd 用户服务，`daemon` 需前台手动运行。TOML/JSONC 写入会保留无关字段/表，但 JSONC 注释在重写时会丢失（解析前会剥离注释）。
+- `install` 只写入三个客户端的 MCP 配置与 `install-manifest.json`（含备份到 `.tracewiki/backups/install/`）；未复制固定版本 runtime、未安装 skill/plugin、未安装 launchd/systemd 用户服务，`daemon` 需前台手动运行。OpenCode 2 的配置路径：存在 `~/.config/opencode/opencode.jsonc` 时用它，否则用已存在的 `opencode.json`，都没有则创建 `opencode.jsonc`（install 与 uninstall 使用同一路径）。server 条目是 `{ type: "local", command: [node, cli, "mcp", "serve", "--root", absRoot] }`，不写 `enabled`（OpenCode 2 用 `disabled: true` 表示禁用；重复安装会把旧的 `{ enabled: true }` 覆盖成该格式）。TOML/JSONC 写入会保留无关字段（如 `$schema`、`provider`），但 JSONC 注释在重写时会丢失（解析前会剥离注释）。
 - `uninstall` 只移除 hash 未变化的条目，发现用户改动返回 `UNINSTALL_MODIFIED` 并保留；不会恢复旧备份覆盖后续人工修改。
 - `privacy scan` 为规则扫描（正则），可能对包含邮箱/手机号/密钥字样的正常文档产生告警；不会解密可选 age 加密（age 加密本身未实现）。
 - `privacy erase` 决定「当前 tree 是否已清除」依据本地 Git `log -S` 与文件扫描；`--rewrite-history` 依赖 `git filter-branch` 且只替换文本文件；不能控制 clone/fork/远端/备份/OS 快照。

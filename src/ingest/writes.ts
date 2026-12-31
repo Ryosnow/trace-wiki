@@ -8,9 +8,37 @@ import { nowIso } from '../util/time.ts';
 import { loadConfig } from '../config/config.ts';
 import { createProposal } from '../wiki/proposal.ts';
 import type { Proposal } from '../wiki/proposal.ts';
-import { MEMORY_TYPES, KNOWLEDGE_TYPES, slugify, normalizeTag } from '../wiki/schema.ts';
+import { MEMORY_TYPES, KNOWLEDGE_TYPES, SLUG_RE, slugify, normalizeTag } from '../wiki/schema.ts';
 import { memoryTemplate, knowledgeTemplate } from '../wiki/templates.ts';
 import { listPages, findPageById } from '../wiki/store.ts';
+
+function pageHasDocument(page: { data: { sources?: any[] } }, docHash: string): boolean {
+  const sources = page.data.sources;
+  if (!Array.isArray(sources)) return false;
+  return sources.some((s) => s && s.kind === 'doc' && (s.sha256 === docHash || s.ref === `file:${docHash}`));
+}
+
+function withContentSuffix(slug: string, docHash: string): string {
+  const suffix = docHash.slice(0, 6);
+  const parts = slug.split('-').filter(Boolean).slice(0, 7);
+  let base = parts.join('-');
+  const budget = 80 - suffix.length - 1;
+  if (base.length > budget) base = base.slice(0, budget).replace(/-+$/g, '');
+  const candidate = base ? `${base}-${suffix}` : `doc-${suffix}`;
+  if (SLUG_RE.test(candidate) && candidate.length <= 80) return candidate;
+  return `doc-${suffix}`;
+}
+
+// shortcut: only applied pages are checked; upgrade when pending proposals must reserve ids too.
+function resolveIngestPageId(root: string, type: string, slug: string, docHash: string): string {
+  const baseId = `${type}:${slug}`;
+  const existing = findPageById(root, baseId);
+  if (!existing || pageHasDocument(existing, docHash)) return baseId;
+  const altId = `${type}:${withContentSuffix(slug, docHash)}`;
+  const alt = findPageById(root, altId);
+  if (!alt || pageHasDocument(alt, docHash)) return altId;
+  throw new TraceWikiError('PAGE_EXISTS', `page ${baseId} already holds a different document and ${altId} is also taken; pass --slug`);
+}
 
 function resolveProject(root: string, projectAlias: string | null, projectId: string | null): { projectId: string | null; projectAlias: string | null } {
   if (!projectAlias && !projectId) return { projectId: null, projectAlias: null };
@@ -147,14 +175,13 @@ export function ingestDocument(root: string, input: {
   }
   const firstHeading = content.match(/^#\s+(.+)$/m)?.[1]?.trim();
   const title = (input.title && input.title.trim()) || firstHeading || path.basename(file).replace(/\.[^.]+$/, '');
-  const slug = input.slug ? input.slug : slugify(title, type);
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+){0,7}$/.test(slug) || slug.length > 80) {
+  const explicitSlug = (input.slug ?? '').trim();
+  const slug = explicitSlug || slugify(title, type);
+  if (!SLUG_RE.test(slug) || slug.length > 80) {
     throw new TraceWikiError('SCHEMA_INVALID', `invalid slug: ${slug}`);
   }
-  let targetPageId = `${type}:${slug}`;
-  if (findPageById(root, targetPageId)) {
-    // explicit update of existing ingested page via same id is allowed; proposal will be update
-  }
+  // Explicit --slug may update that id. Auto slugs reuse the page only for the same document hash.
+  const targetPageId = explicitSlug ? `${type}:${slug}` : resolveIngestPageId(root, type, slug, docHash);
   const operationId = newOperationId();
   const project = resolveProject(root, input.project ?? null, input.projectId ?? null);
   const scope = input.scope || (project.projectId ? 'project' : 'global');

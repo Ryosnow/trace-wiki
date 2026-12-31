@@ -1,5 +1,5 @@
 import { TraceWikiError } from '../util/errors.ts';
-import { isIsoDate } from '../util/ids.ts';
+import { isIsoDate, shortHash } from '../util/ids.ts';
 
 export const KNOWLEDGE_TYPES = ['concept', 'guide', 'entity', 'synthesis'] as const;
 export const MEMORY_TYPES = ['decision', 'pitfall', 'playbook', 'session-handoff'] as const;
@@ -158,9 +158,22 @@ export function slugify(text: string, fallbackPrefix = 'note'): string {
     .split('-')
     .filter(Boolean)
     .slice(0, 7);
-  if (ascii.length === 0) return `${fallbackPrefix}-item`;
+  if (ascii.length === 0) return hashedSlug(text, fallbackPrefix);
   if (ascii.length === 1) return `${ascii[0]}-note`;
   return ascii.join('-').slice(0, 80).replace(/-+$/g, '');
+}
+
+// Chinese and other non-ASCII titles produce no [a-z0-9] tokens. A shared `<prefix>-item`
+// would make every such page the same id, so bind a short sha256 of the original title.
+function hashedSlug(text: string, fallbackPrefix: string): string {
+  const prefix = (fallbackPrefix || 'note').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'note';
+  const parts = prefix.split('-').filter(Boolean).slice(0, 7);
+  const hash = shortHash(text, 8);
+  let base = parts.join('-');
+  const budget = 80 - hash.length - 1;
+  if (base.length > budget) base = base.slice(0, budget).replace(/-+$/g, '');
+  if (!base) base = 'note';
+  return `${base}-${hash}`;
 }
 
 export function validateVerifiedTriple(data: Record<string, any>, errors: string[]): void {

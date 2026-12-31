@@ -6,6 +6,7 @@ import {
   initHome, mustCli, runCli, tempDir, writeFixture, approveAndApply, rememberApplied, ingestApplied, readJson,
 } from './harness.ts';
 import { sha256Hex } from '../src/util/ids.ts';
+import { SLUG_RE, slugify } from '../src/wiki/schema.ts';
 
 test('M1: remember creates proposal; approve/apply writes memory; search/recall/get/context obey layer and freshness rules', (t) => {
   const home = initHome(t);
@@ -181,4 +182,53 @@ test('apply synchronizes wiki/log.md after_sha256 with the attributed page conte
   assert.ok(line, 'log line for operation should exist');
   const token = line.split(' | ').find((part) => part.startsWith('after_sha256='));
   assert.equal(token, `after_sha256=${actualHash}`);
+});
+
+test('ingest Chinese titles get distinct stable page ids and do not overwrite different documents', (t) => {
+  const home = initHome(t);
+  const docDir = tempDir(t, 'tracewiki-zh-');
+  const guideFile = (pageId: string) => path.join(home, 'wiki/knowledge/guides', `${pageId.slice(pageId.indexOf(':') + 1)}.md`);
+  const danxia = writeFixture(docDir, 'danxia.md', '# 丹霞山一日游\n\nDANXIA_BODY 红砂岩。\n');
+  const nanao = writeFixture(docDir, 'nanao.md', '# 南澳岛骑行\n\nNANAO_BODY 海岸。\n');
+  const other = writeFixture(docDir, 'danxia-other.md', '# 丹霞山一日游\n\nDANXIA_OTHER 另一篇正文。\n');
+  const english = writeFixture(docDir, 'sqlite.md', '# SQLite WAL\n\nASCII slug stays sqlite-wal.\n');
+  const named = writeFixture(docDir, '惠州西湖.md', '只有正文，没有一级标题。\nHUIZHOU_BODY\n');
+
+  const pDanxia = ingestApplied(home, danxia, 'guide');
+  const pNanao = ingestApplied(home, nanao, 'guide');
+  assert.equal(pDanxia.target_page_id, `guide:${slugify('丹霞山一日游', 'guide')}`);
+  assert.equal(pNanao.target_page_id, `guide:${slugify('南澳岛骑行', 'guide')}`);
+  assert.notEqual(pDanxia.target_page_id, pNanao.target_page_id);
+  assert.notEqual(pDanxia.target_page_id, 'guide:guide-item');
+  assert.ok(SLUG_RE.test(pDanxia.target_page_id.slice(6)));
+  assert.match(fs.readFileSync(guideFile(pDanxia.target_page_id), 'utf8'), /DANXIA_BODY/);
+  assert.match(fs.readFileSync(guideFile(pNanao.target_page_id), 'utf8'), /NANAO_BODY/);
+
+  const replay = mustCli(home, ['ingest', danxia, '--type', 'guide', '--json']).json();
+  assert.equal(replay.target_page_id, pDanxia.target_page_id);
+  approveAndApply(home, replay.proposal_id);
+  assert.match(fs.readFileSync(guideFile(pDanxia.target_page_id), 'utf8'), /DANXIA_BODY/);
+  assert.equal(fs.readdirSync(path.join(home, 'wiki/knowledge/guides')).filter((name) => name.endsWith('.md')).length, 2);
+
+  const pOther = ingestApplied(home, other, 'guide');
+  assert.notEqual(pOther.target_page_id, pDanxia.target_page_id);
+  assert.match(pOther.target_page_id, new RegExp(`^${pDanxia.target_page_id}-[a-f0-9]{6}$`));
+  assert.match(fs.readFileSync(guideFile(pDanxia.target_page_id), 'utf8'), /DANXIA_BODY/);
+  assert.doesNotMatch(fs.readFileSync(guideFile(pDanxia.target_page_id), 'utf8'), /DANXIA_OTHER/);
+  assert.match(fs.readFileSync(guideFile(pOther.target_page_id), 'utf8'), /DANXIA_OTHER/);
+  const replayOther = mustCli(home, ['ingest', other, '--type', 'guide', '--json']).json();
+  assert.equal(replayOther.target_page_id, pOther.target_page_id);
+  const replayDanxia = mustCli(home, ['ingest', danxia, '--type', 'guide', '--json']).json();
+  assert.equal(replayDanxia.target_page_id, pDanxia.target_page_id);
+
+  const pEn = ingestApplied(home, english, 'guide');
+  assert.equal(pEn.target_page_id, 'guide:sqlite-wal');
+  const titled = mustCli(home, ['ingest', named, '--type', 'guide', '--title', '丹霞山', '--slug', 'danxia-ridge', '--json']).json();
+  assert.equal(titled.title, '丹霞山');
+  assert.equal(titled.target_page_id, 'guide:danxia-ridge');
+  approveAndApply(home, titled.proposal_id);
+  assert.match(fs.readFileSync(guideFile('guide:danxia-ridge'), 'utf8'), /HUIZHOU_BODY/);
+  const autoName = ingestApplied(home, named, 'concept');
+  assert.equal(autoName.target_page_id, `concept:${slugify('惠州西湖', 'concept')}`);
+  assert.notEqual(autoName.target_page_id, 'concept:concept-item');
 });

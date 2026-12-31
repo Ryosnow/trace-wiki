@@ -54,7 +54,10 @@ test('install generates idempotent client-specific configs with absolute paths, 
   assert.equal(oc.theme, 'x');
   assert.deepEqual(oc.mcp.servers.other, { type: 'local', command: ['other'] });
   assert.equal(oc.mcp.servers.tracewiki.type, 'local');
+  assert.equal(oc.mcp.servers.tracewiki.enabled, undefined);
   assert.equal(Array.isArray(oc.mcp.servers.tracewiki.command), true);
+  assert.ok(path.isAbsolute(oc.mcp.servers.tracewiki.command[0]));
+  assert.deepEqual(oc.mcp.servers.tracewiki.command.slice(2), ['mcp', 'serve', '--root', path.resolve(root)]);
   assert.ok(oc.mcp.servers.tracewiki.command.includes(path.resolve(root)));
   const manifest = readJson(path.join(root, 'install-manifest.json'));
   assert.equal(manifest.changes.length, 3);
@@ -130,4 +133,77 @@ test('uninstall on untouched installs restores unrelated fields and deletes newl
   mustCli(r2, ['install', '--agents', 'claude-code', '--client-home', home2, '--json']);
   mustCli(r2, ['uninstall', '--agents', 'claude-code', '--client-home', home2, '--json']);
   assert.deepEqual(JSON.parse(fs.readFileSync(claude2, 'utf8')), origClaude);
+});
+
+test('opencode install prefers jsonc, drops enabled, and uninstall keeps user fields', (t) => {
+  const root = initHome(t);
+  const home = path.join(tempDir(t, 'tracewiki-clienthome-'), 'home with space');
+  const dir = path.join(home, '.config', 'opencode');
+  const jsonc = path.join(dir, 'opencode.jsonc');
+  const json = path.join(dir, 'opencode.json');
+  fs.mkdirSync(dir, { recursive: true });
+  const userJson = JSON.stringify({ leftover: true }, null, 2) + '\n';
+  fs.writeFileSync(json, userJson);
+  fs.writeFileSync(jsonc, `{
+  // keep provider
+  "$schema": "https://opencode.ai/config.json",
+  "provider": { "opencode-go": {} },
+  "mcp": {
+    "servers": {
+      "other": { "type": "local", "command": ["other"], },
+      "tracewiki": { "type": "local", "command": ["stale"], "enabled": true },
+    },
+  },
+}
+`);
+  const inst = mustCli(root, ['install', '--agents', 'opencode', '--client-home', home, '--json']).json();
+  assert.equal(inst.changes[0].file, jsonc);
+  assert.equal(inst.changes[0].status, 'installed');
+  assert.equal(fs.readFileSync(json, 'utf8'), userJson);
+  const oc = JSON.parse(fs.readFileSync(jsonc, 'utf8'));
+  assert.equal(oc.$schema, 'https://opencode.ai/config.json');
+  assert.deepEqual(oc.provider, { 'opencode-go': {} });
+  assert.deepEqual(oc.mcp.servers.other, { type: 'local', command: ['other'] });
+  const cmd = oc.mcp.servers.tracewiki.command;
+  assert.equal(oc.mcp.servers.tracewiki.type, 'local');
+  assert.equal(oc.mcp.servers.tracewiki.enabled, undefined);
+  assert.equal(Object.hasOwn(oc.mcp.servers.tracewiki, 'enabled'), false);
+  assert.ok(path.isAbsolute(cmd[0]));
+  assert.ok(path.isAbsolute(cmd[1]));
+  assert.ok(fs.existsSync(cmd[1]));
+  assert.deepEqual(cmd.slice(2), ['mcp', 'serve', '--root', path.resolve(root)]);
+  const bytes = fs.readFileSync(jsonc, 'utf8');
+  const inst2 = mustCli(root, ['install', '--agents', 'opencode', '--client-home', home, '--json']).json();
+  assert.equal(inst2.changes[0].status, 'unchanged');
+  assert.equal(inst2.changes[0].file, jsonc);
+  assert.equal(fs.readFileSync(jsonc, 'utf8'), bytes);
+  const un = mustCli(root, ['uninstall', '--agents', 'opencode', '--client-home', home, '--json']).json();
+  assert.equal(un.ok, true);
+  const after = JSON.parse(fs.readFileSync(jsonc, 'utf8'));
+  assert.equal(after.$schema, 'https://opencode.ai/config.json');
+  assert.deepEqual(after.provider, { 'opencode-go': {} });
+  assert.deepEqual(after.mcp.servers.other, { type: 'local', command: ['other'] });
+  assert.equal(after.mcp.servers.tracewiki, undefined);
+  assert.equal(fs.readFileSync(json, 'utf8'), userJson);
+});
+
+test('opencode install creates opencode.jsonc when neither config exists', (t) => {
+  const root = initHome(t);
+  const home = path.join(tempDir(t, 'tracewiki-clienthome-'), 'empty-home');
+  fs.mkdirSync(home, { recursive: true });
+  const jsonc = path.join(home, '.config', 'opencode', 'opencode.jsonc');
+  const json = path.join(home, '.config', 'opencode', 'opencode.json');
+  const dry = mustCli(root, ['install', '--agents', 'opencode', '--client-home', home, '--dry-run', '--json']).json();
+  assert.equal(dry.changes[0].file, jsonc);
+  assert.equal(fs.existsSync(jsonc), false);
+  assert.equal(fs.existsSync(json), false);
+  const inst = mustCli(root, ['install', '--agents', 'opencode', '--client-home', home, '--json']).json();
+  assert.equal(inst.changes[0].file, jsonc);
+  assert.equal(fs.existsSync(json), false);
+  const oc = JSON.parse(fs.readFileSync(jsonc, 'utf8'));
+  assert.equal(oc.mcp.servers.tracewiki.type, 'local');
+  assert.equal(oc.mcp.servers.tracewiki.enabled, undefined);
+  assert.deepEqual(oc.mcp.servers.tracewiki.command.slice(2), ['mcp', 'serve', '--root', path.resolve(root)]);
+  mustCli(root, ['uninstall', '--agents', 'opencode', '--client-home', home, '--json']);
+  assert.equal(fs.existsSync(jsonc), false);
 });

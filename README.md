@@ -91,7 +91,7 @@ export OPENCODE_API_KEY=...
 | `get <page-id> [--section S]` | 读取页面/章节、citation、page hash、warnings |
 | `context <query>` | 显式生成有界多页摘录（默认排除 hypothesis；`--include-hypothesis` 打开） |
 | `remember <text> --type decision\|pitfall\|playbook\|session-handoff` | 写 manual memory proposal（私有原始陈述存 `.tracewiki/manual/`） |
-| `ingest <file...> --type concept\|guide\|entity\|synthesis` | 导入 Markdown/文本到 knowledge proposal（私有副本存 `.tracewiki/documents/`） |
+| `ingest <file...> --type concept\|guide\|entity\|synthesis [--title T] [--slug S]` | 导入 Markdown/文本到 knowledge proposal（私有副本存 `.tracewiki/documents/`）。ASCII 标题 slug 不变（`SQLite WAL` → `sqlite-wal`）；纯中文等无法得到 ASCII 词的标题用 `<类型>-<标题 sha256 前 8 位>`，避免撞成同一个 `<type>-item`。同一文档再次导入仍指向该页；同标题但内容不同时不覆盖，另建带内容 hash 后缀的页面 |
 | `review list/show/diff/approve/apply/reject` | proposal 审核与应用；approval 绑定 revision/hash/base files、默认 15 分钟、单次使用 |
 | `review defer <page-id> --until 30d --reason ...` | 只对唯一 `ttl_expired` 延期，最长 90 天 |
 | `review resolve <page-id> --with <other>` | 显式解除双向冲突 |
@@ -203,7 +203,7 @@ command = "/absolute/path/to/node"
 args = ["/absolute/path/to/bin/tracewiki", "mcp", "serve", "--root", "/absolute/path/tracewiki"]
 ```
 
-OpenCode (`~/.config/opencode/opencode.json`，V2 `mcp.servers` + command 数组)：
+OpenCode 2（已有 `~/.config/opencode/opencode.jsonc` 时写这个文件，否则沿用已有的 `opencode.json`，都没有则创建 `opencode.jsonc`。`mcp.servers` 为 `type: local` + command 数组；不写 `enabled`，禁用用 `disabled: true`）：
 
 ```json
 {
@@ -211,8 +211,7 @@ OpenCode (`~/.config/opencode/opencode.json`，V2 `mcp.servers` + command 数组
     "servers": {
       "tracewiki": {
         "type": "local",
-        "command": ["/absolute/path/to/node", "/absolute/path/to/bin/tracewiki", "mcp", "serve", "--root", "/absolute/path/tracewiki"],
-        "enabled": true
+        "command": ["/absolute/path/to/node", "/absolute/path/to/bin/tracewiki", "mcp", "serve", "--root", "/absolute/path/tracewiki"]
       }
     }
   }
@@ -241,7 +240,7 @@ node --test tests/*.test.ts
 npm test
 ```
 
-当前共 47 个测试，覆盖 frontmatter/schema、分层与过期过滤、search/recall/get/context、review apply/reject/approval 绑定、journal 各 failpoint 崩溃恢复与外部编辑冲突、生命周期迁移、三家 JSONL adapter/脱敏/blob/截断/增量/状态重建、candidate R1–R6、triage 预算/重试/隔离、MCP 协议、privacy scan/erase 与共享 blob、路径逃逸/越层/假 approval、install/uninstall 幂等与用户改动保护等。
+当前共 64 个测试，覆盖 frontmatter/schema、中文标题 slug、分层与过期过滤、search/recall/get/context、review apply/reject/approval 绑定、journal 各 failpoint 崩溃恢复与外部编辑冲突、生命周期迁移、三家 JSONL adapter/脱敏/blob/截断/增量/状态重建、candidate R1–R6、triage 预算/重试/隔离、MCP 协议、privacy scan/erase 与共享 blob、路径逃逸/越层/假 approval、install/uninstall 幂等与用户改动保护（含 OpenCode 2 的 jsonc 配置）等。
 
 ## 当前实现状态与 MVP 边界
 

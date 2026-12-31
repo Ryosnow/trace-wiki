@@ -40,8 +40,18 @@ export function resolveCliPath(): string {
 export function clientConfigPath(client: string, home: string): string {
   if (client === 'claude-code' || client === 'claude') return path.join(home, '.claude.json');
   if (client === 'codex') return path.join(home, '.codex', 'config.toml');
-  if (client === 'opencode') return path.join(home, '.config', 'opencode', 'opencode.json');
+  if (client === 'opencode') return opencodeConfigPath(home);
   throw new TraceWikiError('USAGE', `unknown agent client: ${client}`);
+}
+
+// OpenCode 2 reads opencode.jsonc. Keep an existing opencode.json if that is all the user has.
+function opencodeConfigPath(home: string): string {
+  const dir = path.join(home, '.config', 'opencode');
+  const jsonc = path.join(dir, 'opencode.jsonc');
+  const json = path.join(dir, 'opencode.json');
+  if (fs.existsSync(jsonc)) return jsonc;
+  if (fs.existsSync(json)) return json;
+  return jsonc;
 }
 
 function normalizeAgent(a: string): string {
@@ -131,7 +141,8 @@ function updateOpencodeJson(text: string | null, root: string, name: string, opt
   const obj = parseJsonConfig(text);
   const servers = opencodeServers(obj);
   const cmd = mcpCommandFor(root, opts);
-  servers[name] = { type: 'local', command: [cmd.node, ...cmd.args], enabled: true };
+  // OpenCode 2 rejects `enabled`. Omit it; `disabled: true` is how that client turns a server off.
+  servers[name] = { type: 'local', command: [cmd.node, ...cmd.args] };
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
