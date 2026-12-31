@@ -4,7 +4,7 @@ export const BOOLEAN_FLAGS = new Set([
   'json', 'knowledge', 'memory', 'any', 'regex', 'include-stale', 'include-disputed',
   'include-deprecated', 'include-hypothesis', 'yes', 'dry-run', 'all', 'once',
   'rewrite-history', 'help', 'version', 'force', 'offline', 'skip-capture',
-  'allow-source', 'no-color', 'verbose', 'with-examples', 'fix', 'exclude-raw', 'exclude-hypothesis', 'apply',
+  'allow-source', 'no-color', 'verbose', 'with-examples', 'with-mcp', 'fix', 'exclude-raw', 'exclude-hypothesis', 'apply',
 ]);
 
 export interface ParsedArgs {

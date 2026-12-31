@@ -28,6 +28,14 @@ node src/cli/index.ts version
 ./bin/tracewiki init --root ~/tracewiki
 ```
 
+**推荐使用方式：CLI + skill（默认）**。安装 skill 到本机已使用的 coding agent（默认就不改任何 MCP 配置；需要 MCP 时再加 `--with-mcp`）：
+
+```bash
+./bin/tracewiki install --root ~/tracewiki
+# 或指定 agent
+./bin/tracewiki install --root ~/tracewiki --agents claude-code,codex,opencode
+```
+
 写入一条人工 memory，按默认 `review` 模式只生成 proposal，人工批准后应用：
 
 ```bash
@@ -81,8 +89,8 @@ export OPENCODE_API_KEY=...
 | 命令 | 作用 |
 |---|---|
 | `init [--mode review]` | 创建目录、`tracewiki.toml`、Wiki 结构、Git、install id |
-| `install [--agents claude-code,codex,opencode] [--dry-run] [--client-home DIR]` | 幂等写入各 agent 的 MCP 配置与 `install-manifest.json` |
-| `uninstall [--agents ...]` | 只移除仍与安装时 hash 一致的配置项；用户改过则报 `UNINSTALL_MODIFIED` |
+| `install [--agents claude-code,codex,opencode] [--with-mcp] [--dry-run] [--client-home DIR]` | 默认幂等安装 `tracewiki` skill（写入各 agent skills 目录），并记录到 `install-manifest.json`；只有加 `--with-mcp` 才同时写 MCP 配置 |
+| `uninstall [--agents ...] [--dry-run]` | 只移除仍与安装时 hash 一致的 skill/MCP 项；用户改过则报 `UNINSTALL_MODIFIED` 并保留 |
 | `doctor [--json]` | 检查 Node/rg/配置/权限/state/journal/Git/adapter/budget/privacy |
 | `status [--json]` | 采集、双层页数、review、stale/disputed、预算与最近运行状态 |
 | `config show/set/edit` | 查看/修改 `tracewiki.toml`（`policy.mode` 等） |
@@ -147,7 +155,8 @@ $TRACEWIKI_HOME/
 - `src/distill/`：R1–R6 候选规则、预算 ledger、provider 适配（OpenAI 兼容 + fake）、runner、triage/validation/policy
 - `src/scheduler/`：pause/resume/control/heartbeat
 - `src/mcp/`：只读 MCP stdio server
-- `src/integrations/`：Claude Code / Codex / OpenCode 配置安装与卸载
+- `src/integrations/`：Claude Code / Codex / OpenCode skill 与 MCP 配置安装/卸载（hash 校验、备份保护）
+- `skills/tracewiki/SKILL.md`：给 agent 使用的 TraceWiki skill 说明（CLI 用法、引用与 review 规则）
 - `src/privacy/`：扫描与擦除
 - `src/cli/`：命令路由与输出
 
@@ -173,7 +182,38 @@ SQLite 只存可重建运行态（游标、事件 JSON 缓存、候选、proposa
 - 到期由查询时实时 `review_after` 判断，不依赖 daemon 或 lint；active hypothesis 在 search 中可见但带 `HYPOTHESIS_UNVERIFIED`，context 默认排除。
 - 每个结果带 `path#Lx` citation、`page_sha256`、`excerpt_sha256`、`snapshot_id`、`wiki_revision`、claim/freshness/warnings/sources；扫描前后文件 hash 变化会重试一次，仍变化返回 `SNAPSHOT_CHANGED`。
 
-## MCP
+## CLI + Skill（推荐默认）
+
+TraceWiki 默认以 **CLI + skill** 方式接入 coding agent：agent 通过 skill 学会调用 `tracewiki` CLI，不需要把 MCP server 常驻在客户端里。`tracewiki install` 默认只安装 skill 文件，不改动任何 MCP 配置；需要 MCP 时显式传 `--with-mcp`。
+
+```bash
+# 默认：只安装 skill（幂等，支持 --dry-run 预览）
+./bin/tracewiki install --root ~/tracewiki
+
+# 同时安装只读 MCP server 配置（OpenCode 2 写 opencode.jsonc / 沿用已有 opencode.json；不写 enabled）
+./bin/tracewiki install --root ~/tracewiki --with-mcp
+```
+
+skill 目标路径（`<clientHome>` 默认 `~`）：
+
+- Claude Code：`~/.claude/skills/tracewiki/SKILL.md`
+- Codex：`~/.codex/skills/tracewiki/SKILL.md`
+- OpenCode：`~/.config/opencode/skills/tracewiki/SKILL.md`
+
+`install-manifest.json` 的 `changes[]` 用 `kind: "skill" | "mcp"` 区分两类条目。skill 内容来自仓库的 [`skills/tracewiki/SKILL.md`](skills/tracewiki/SKILL.md)：
+
+- **何时用**：查询本地 knowledge（概念/指南/实体/综述）或 memory（决策/踩坑/playbook/交接），如"之前怎么决定的/有没有踩过坑/查一下 XX 的资料"。
+- **命令速查**：`search`（`--knowledge`/`--memory`/`--layer`/`--json`）、`recall`（只搜 memory）、`context --max-chars`、`get --section`、`remember`（decision/pitfall/playbook/session-handoff）、`ingest`（concept/guide/entity/synthesis）。
+- **使用规则**：回答必须引用 `path#line` 或 citation；`hypothesis`/`stale`/`disputed` 不能当定论并要提示用户（search 默认过滤 stale/disputed/deprecated）；agent 不得直接编辑 wiki 文件或绕开 review，写入只生成 proposal、需人工 approve/apply；先 search/recall 拿摘要，再 get/context 取需要的部分以节省上下文；CLI 不在 PATH 时使用安装输出/`install-manifest.json` 中的绝对路径，或先 `tracewiki version` 确认。
+
+覆盖与回滚保护：
+
+- 若目标位置已有用户手写的同名 `SKILL.md`（内容不同），`install` 不会静默覆盖：返回 `SKILL_EXISTS_CONFLICT`（已安装后被用户改过则 `SKILL_MODIFIED`），保留原文件并在输出/错误中说明（原文件同时备份到 `.tracewiki/backups/install/`）。
+- `uninstall` 对 skill 与 MCP 配置都按安装时 hash 校验，只删除未改动的条目；用户改过则报 `UNINSTALL_MODIFIED` 并保留。安装前已存在的同内容文件视为用户所有，卸载时不删除。
+
+## MCP（可选）
+
+MCP 是可选的接入方式；默认安装不会写 MCP 配置，使用 `install --with-mcp` 才会添加以下配置。
 
 启动只读 stdio server：
 
@@ -240,7 +280,7 @@ node --test tests/*.test.ts
 npm test
 ```
 
-当前共 64 个测试，覆盖 frontmatter/schema、中文标题 slug、分层与过期过滤、search/recall/get/context、review apply/reject/approval 绑定、journal 各 failpoint 崩溃恢复与外部编辑冲突、生命周期迁移、三家 JSONL adapter/脱敏/blob/截断/增量/状态重建、candidate R1–R6、triage 预算/重试/隔离、MCP 协议、privacy scan/erase 与共享 blob、路径逃逸/越层/假 approval、install/uninstall 幂等与用户改动保护（含 OpenCode 2 的 jsonc 配置）等。
+当前共 67 个测试，覆盖 frontmatter/schema、中文标题 slug、分层与过期过滤、search/recall/get/context、review apply/reject/approval 绑定、journal 各 failpoint 崩溃恢复与外部编辑冲突、生命周期迁移、三家 JSONL adapter/脱敏/blob/截断/增量/状态重建、candidate R1–R6、triage 预算/重试/隔离、MCP 协议、privacy scan/erase 与共享 blob、路径逃逸/越层/假 approval、skill 默认安装/三客户端路径与内容/幂等/卸载保留用户改动/同名手写文件冲突保护、`--with-mcp` 配置安装以及 uninstall 幂等与用户改动保护（含 OpenCode 2 的 jsonc 配置）等。
 
 ## 当前实现状态与 MVP 边界
 
@@ -250,6 +290,6 @@ npm test
 - M1：`ingest`、`remember`、`review list/show/diff/approve/apply/reject`（另有 defer/resolve）、`search`/`recall`/`get`/`context`、双层 index、`lint`（含 `--fix` TTL 迁移）、`reindex`、状态机/冲突/supersede/override/retract。
 - M2：OpenCode/Claude Code/Codex 本地 JSONL adapter（常见事件形状）、容错半行/截断/重复、增量游标、source generation、sealed manifest、blob 外置、脱敏、权限、`capture replay` 重建 state。
 - M3：R1–R6 确定性候选、无候选零 LLM 调用、批量 triage/writer、OpenAI 兼容 provider（默认 `opencode-go/deepseek-v4.1-flash`）+ fake/scripted provider、预算 reservation/settlement 与硬上限、skip cache、repair/retry、quarantine、pause/resume、proposal 生成（默认 review）。
-- M4：只读 MCP stdio server（6 工具，source 默认关闭）、`doctor`/`status`、`privacy scan/erase`、`trace erase/retention`、`source show`、三客户端 install/uninstall（dry-run/幂等/用户修改保护）、`budget show/reconcile`、`report show`、`wiki log`。
+- M4：CLI + skill 默认安装（三客户端 skill 路径、幂等、冲突保护、hash 校验卸载）、可选只读 MCP stdio server（6 工具，source 默认关闭，`--with-mcp` 安装）、`doctor`/`status`、`privacy scan/erase`、`trace erase/retention`、`source show`、`budget show/reconcile`、`report show`、`wiki log`。
 
 明确未实现/限制（详见 `IMPLEMENTATION-NOTES.md`）：`guarded-auto`/`auto` 自动应用、自动 merge、`wiki promote`、`review accept/reverify`、持久系统服务安装（launchd/systemd）、runtime 固定版本复制、完整真实客户端版本矩阵与全部边界格式、OCR/PDF/DOCX、语义 sidecar 等。

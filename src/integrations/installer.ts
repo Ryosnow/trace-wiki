@@ -4,22 +4,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TraceWikiError } from '../util/errors.ts';
 import { ensureDirSafe } from '../util/paths.ts';
-import { writeFileAtomic, writeJsonAtomic, readJsonIfExists, readTextIfExists, removeFileIfExists, fileSha256 } from '../util/fs.ts';
+import { writeFileAtomic, writeJsonAtomic, readJsonIfExists, readTextIfExists, removeFileIfExists } from '../util/fs.ts';
 import { sha256Hex } from '../util/ids.ts';
 import { nowIso } from '../util/time.ts';
 import { unifiedDiff } from '../util/diff.ts';
+
+export type InstallKind = 'skill' | 'mcp';
 
 export interface InstallOptions {
   root: string;
   agents?: string[];
   name?: string;
   dryRun?: boolean;
+  withMcp?: boolean;
   clientHome?: string;
   nodePath?: string;
   cliPath?: string;
+  skillPath?: string;
 }
 
 export interface InstallChange {
+  kind?: InstallKind;
   client: string;
   file: string;
   pointer: string;
@@ -35,6 +40,25 @@ export function resolveCliPath(): string {
     if (fs.existsSync(candidate)) return candidate;
   } catch { /* ignore */ }
   return path.resolve(process.argv[1] || 'bin/tracewiki');
+}
+
+export function resolveSkillSourcePath(): string {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const candidate = path.resolve(here, '../../skills/tracewiki/SKILL.md');
+    if (fs.existsSync(candidate)) return candidate;
+  } catch { /* ignore */ }
+  const cli = resolveCliPath();
+  const candidate = path.resolve(path.dirname(cli), '../skills/tracewiki/SKILL.md');
+  if (fs.existsSync(candidate)) return candidate;
+  return candidate;
+}
+
+export function clientSkillPath(client: string, home: string): string {
+  if (client === 'claude-code' || client === 'claude') return path.join(home, '.claude', 'skills', 'tracewiki', 'SKILL.md');
+  if (client === 'codex') return path.join(home, '.codex', 'skills', 'tracewiki', 'SKILL.md');
+  if (client === 'opencode') return path.join(home, '.config', 'opencode', 'skills', 'tracewiki', 'SKILL.md');
+  throw new TraceWikiError('USAGE', `unknown agent client: ${client}`);
 }
 
 export function clientConfigPath(client: string, home: string): string {
@@ -109,6 +133,14 @@ function mcpCommandFor(root: string, opts: InstallOptions): { node: string; cli:
   const node = path.resolve(opts.nodePath || process.execPath);
   const cli = path.resolve(opts.cliPath || resolveCliPath());
   return { node, cli, args: [cli, 'mcp', 'serve', '--root', path.resolve(root)] };
+}
+
+function backupOriginal(root: string, file: string, content: string, hash: string, stamp: string): string {
+  const backupDir = path.join(root, '.tracewiki', 'backups', 'install', stamp.replace(/[:.]/g, '-'));
+  ensureDirSafe(backupDir, 0o700);
+  const backupFile = path.join(backupDir, `${hash.slice(0, 12)}-${path.basename(file)}`);
+  if (!fs.existsSync(backupFile)) writeFileAtomic(backupFile, content, 0o600);
+  return backupFile;
 }
 
 function updateClaudeJson(text: string | null, root: string, name: string, opts: InstallOptions): string {
@@ -215,6 +247,25 @@ function pointerFor(client: string, name: string): string {
   return `/${name}`;
 }
 
+function skillPointer(): string {
+  return '/skills/tracewiki/SKILL.md';
+}
+
+function kindOf(change: InstallChange): InstallKind {
+  if (change.kind === 'skill' || change.kind === 'mcp') return change.kind;
+  if (change.pointer === skillPointer() || change.pointer?.startsWith('/skills/')) return 'skill';
+  return 'mcp';
+}
+
+function loadSkillContent(opts: InstallOptions): string {
+  const source = opts.skillPath ? path.resolve(opts.skillPath) : resolveSkillSourcePath();
+  try {
+    return fs.readFileSync(source, 'utf8');
+  } catch (err: any) {
+    throw new TraceWikiError('SKILL_SOURCE_MISSING', `cannot read skill source ${source}: ${err.message}`);
+  }
+}
+
 export function manifestPath(root: string): string {
   return path.join(root, 'install-manifest.json');
 }
@@ -233,7 +284,76 @@ export function installIntegrations(opts: InstallOptions): any {
   const results: any[] = [];
   const stamp = nowIso();
   const cmd = mcpCommandFor(root, opts);
+  const skillContent = loadSkillContent(opts);
+  const skillHash = sha256Hex(skillContent);
+  const skillSource = opts.skillPath ? path.resolve(opts.skillPath) : resolveSkillSourcePath();
+
   for (const client of agents) {
+    // 1) Skill file (always installed; default integration mode).
+    const skillFile = clientSkillPath(client, home);
+    const skillPointerVal = skillPointer();
+    const skillOriginal = readTextIfExists(skillFile);
+    const skillCurrentHash = skillOriginal === null ? null : sha256Hex(skillOriginal);
+    const skillIdx = changes.findIndex((c) => kindOf(c) === 'skill' && c.client === client && c.file === skillFile && c.pointer === skillPointerVal);
+    const prevSkill = skillIdx >= 0 ? changes[skillIdx] : null;
+    const skillRel = path.relative(root, skillFile).startsWith('..') ? skillFile : path.relative(root, skillFile);
+    const skillDiff = unifiedDiff(`a/${skillRel}`, skillOriginal ?? '', `b/${skillRel}`, skillContent);
+    const skillPreexistingDifferent = skillOriginal !== null && skillCurrentHash !== skillHash;
+    const managedUnmodified = !!prevSkill && skillCurrentHash === prevSkill.installed_sha256;
+    const skillConflict = skillPreexistingDifferent && !managedUnmodified;
+
+    if (skillConflict) {
+      const backupFile = opts.dryRun ? null : backupOriginal(root, skillFile, skillOriginal!, skillCurrentHash!, stamp);
+      results.push({
+        kind: 'skill',
+        client,
+        file: skillFile,
+        pointer: skillPointerVal,
+        status: 'error',
+        code: prevSkill ? 'SKILL_MODIFIED' : 'SKILL_EXISTS_CONFLICT',
+        message: prevSkill
+          ? `existing SKILL.md was modified after install; left untouched${backupFile ? ` (backup: ${backupFile})` : ''}. Manually merge/remove it, or restore the installed version, then re-run install.`
+          : `existing user SKILL.md differs from TraceWiki skill; left untouched${backupFile ? ` (backup: ${backupFile})` : ''}. Move/remove the existing file, or merge manually, then re-run install.`,
+        backup: backupFile,
+      });
+    } else {
+      const skillUnchanged = skillOriginal !== null && skillCurrentHash === skillHash;
+      const skillBaseSha = prevSkill ? prevSkill.base_sha256 : (skillOriginal !== null ? skillCurrentHash : null);
+      if (!opts.dryRun) {
+        if (!skillUnchanged) {
+          ensureDirSafe(path.dirname(skillFile), 0o755);
+          if (skillOriginal !== null) {
+            backupOriginal(root, skillFile, skillOriginal, skillCurrentHash!, stamp);
+          }
+          const mode = skillOriginal !== null ? (fs.statSync(skillFile).mode & 0o777) : 0o644;
+          writeFileAtomic(skillFile, skillContent, mode);
+        }
+        const entry: InstallChange = {
+          kind: 'skill',
+          client,
+          file: skillFile,
+          pointer: skillPointerVal,
+          base_sha256: skillBaseSha,
+          installed_sha256: skillHash,
+          created_at: prevSkill?.created_at || stamp,
+        };
+        if (skillIdx >= 0) changes[skillIdx] = entry;
+        else changes.push(entry);
+      }
+      results.push({
+        kind: 'skill',
+        client,
+        file: skillFile,
+        pointer: skillPointerVal,
+        status: skillUnchanged ? 'unchanged' : (opts.dryRun ? 'dry-run' : 'installed'),
+        base_sha256: skillBaseSha,
+        installed_sha256: skillHash,
+        diff: skillDiff,
+      });
+    }
+
+    // 2) MCP config (optional; only with --with-mcp).
+    if (!opts.withMcp) continue;
     const file = clientConfigPath(client, home);
     const original = readTextIfExists(file);
     const baseHashCurrent = original === null ? null : sha256Hex(original);
@@ -241,12 +361,12 @@ export function installIntegrations(opts: InstallOptions): any {
     try {
       next = transformForClient(client, original, root, name, opts);
     } catch (err: any) {
-      results.push({ client, file, status: 'error', code: err.code || 'CONFIG_INVALID', message: err.message });
+      results.push({ kind: 'mcp', client, file, status: 'error', code: err.code || 'CONFIG_INVALID', message: err.message });
       continue;
     }
     const installedHash = sha256Hex(next);
     const pointer = pointerFor(client, name);
-    const existingIdx = changes.findIndex((c) => c.client === client && c.file === file && c.pointer === pointer);
+    const existingIdx = changes.findIndex((c) => kindOf(c) === 'mcp' && c.client === client && c.file === file && c.pointer === pointer);
     const previous = existingIdx >= 0 ? changes[existingIdx] : null;
     const baseSha = previous ? previous.base_sha256 : baseHashCurrent;
     const diff = unifiedDiff(`a/${path.basename(file)}`, original ?? '', `b/${path.basename(file)}`, next);
@@ -265,12 +385,12 @@ export function installIntegrations(opts: InstallOptions): any {
         writeFileAtomic(file, next, mode);
       }
       const entry: InstallChange = {
-        client, file, pointer, base_sha256: baseSha, installed_sha256: installedHash, created_at: previous?.created_at || stamp,
+        kind: 'mcp', client, file, pointer, base_sha256: baseSha, installed_sha256: installedHash, created_at: previous?.created_at || stamp,
       };
       if (existingIdx >= 0) changes[existingIdx] = entry;
       else changes.push(entry);
     }
-    results.push({ client, file, pointer, status: unchanged ? 'unchanged' : (opts.dryRun ? 'dry-run' : 'installed'), base_sha256: baseSha, installed_sha256: installedHash, diff });
+    results.push({ kind: 'mcp', client, file, pointer, status: unchanged ? 'unchanged' : (opts.dryRun ? 'dry-run' : 'installed'), base_sha256: baseSha, installed_sha256: installedHash, diff });
   }
   if (!opts.dryRun) {
     const nextManifest = {
@@ -280,15 +400,17 @@ export function installIntegrations(opts: InstallOptions): any {
       name,
       node: cmd.node,
       cli: cmd.cli,
+      skill_source: skillSource,
+      with_mcp: !!opts.withMcp,
       service: { kind: null, name: null, cwd: root },
       environment: { path_entries: [path.dirname(cmd.node)], env_refs: ['OPENCODE_API_KEY'] },
       changes,
       updated_at: stamp,
     };
     writeJsonAtomic(manifestPath(root), nextManifest, 0o600);
-    return { ok: results.every((r) => r.status !== 'error'), root, manifest: manifestPath(root), changes: results, dry_run: false };
+    return { ok: results.every((r) => r.status !== 'error'), root, manifest: manifestPath(root), changes: results, dry_run: false, with_mcp: !!opts.withMcp };
   }
-  return { ok: results.every((r) => r.status !== 'error'), root, changes: results, dry_run: true };
+  return { ok: results.every((r) => r.status !== 'error'), root, changes: results, dry_run: true, with_mcp: !!opts.withMcp };
 }
 
 export function uninstallIntegrations(opts: { root: string; agents?: string[]; clientHome?: string; name?: string; dryRun?: boolean }): any {
@@ -305,16 +427,39 @@ export function uninstallIntegrations(opts: { root: string; agents?: string[]; c
       remaining.push(change);
       continue;
     }
+    const kind = kindOf(change);
     const current = readTextIfExists(change.file);
     if (current === null) {
-      results.push({ client: change.client, file: change.file, status: 'already_absent' });
+      results.push({ kind, client: change.client, file: change.file, pointer: change.pointer, status: 'already_absent' });
       continue;
     }
     const currentSha = sha256Hex(current);
     if (currentSha !== change.installed_sha256) {
       conflict = true;
       remaining.push(change);
-      results.push({ client: change.client, file: change.file, pointer: change.pointer, status: 'UNINSTALL_MODIFIED', message: 'client config changed since install; left untouched' });
+      results.push({
+        kind,
+        client: change.client,
+        file: change.file,
+        pointer: change.pointer,
+        status: 'UNINSTALL_MODIFIED',
+        message: kind === 'skill'
+          ? 'SKILL.md changed since install; left untouched'
+          : 'client config changed since install; left untouched',
+      });
+      continue;
+    }
+    if (kind === 'skill') {
+      // Skill file was pre-existing with identical content: never delete a user-owned file.
+      if (change.base_sha256 !== null) {
+        results.push({ kind, client: change.client, file: change.file, pointer: change.pointer, status: opts.dryRun ? 'dry-run-preserve' : 'preserved_preexisting' });
+        continue;
+      }
+      if (!opts.dryRun) {
+        removeFileIfExists(change.file);
+        try { fs.rmdirSync(path.dirname(change.file)); } catch { /* keep non-empty dir */ }
+      }
+      results.push({ kind, client: change.client, file: change.file, pointer: change.pointer, status: opts.dryRun ? 'dry-run-remove' : 'removed' });
       continue;
     }
     let next: string;
@@ -322,7 +467,7 @@ export function uninstallIntegrations(opts: { root: string; agents?: string[]; c
       const name = opts.name || manifest.name || 'tracewiki';
       next = removeFromClient(change.client, current, name);
     } catch (err: any) {
-      results.push({ client: change.client, file: change.file, status: 'error', code: err.code || 'UNINSTALL_ERROR', message: err.message });
+      results.push({ kind, client: change.client, file: change.file, status: 'error', code: err.code || 'UNINSTALL_ERROR', message: err.message });
       conflict = true;
       remaining.push(change);
       continue;
@@ -335,7 +480,7 @@ export function uninstallIntegrations(opts: { root: string; agents?: string[]; c
         writeFileAtomic(change.file, next, 0o644);
       }
     }
-    results.push({ client: change.client, file: change.file, pointer: change.pointer, status: opts.dryRun ? 'dry-run-remove' : 'removed' });
+    results.push({ kind, client: change.client, file: change.file, pointer: change.pointer, status: opts.dryRun ? 'dry-run-remove' : 'removed' });
   }
   if (!opts.dryRun) {
     const nextManifest = { ...manifest, changes: remaining, updated_at: nowIso() };

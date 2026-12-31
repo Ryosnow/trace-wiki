@@ -442,8 +442,10 @@ Usage: tracewiki [--root <dir>] <command> [options]
 
 Commands:
   init [--mode review]              Initialize home/config/wiki/git
-  install [--agents ...]            Install MCP config for claude-code, codex, opencode
-  uninstall [--agents ...]          Remove only unchanged installed config entries
+  install [--agents ...] [--with-mcp] [--dry-run]
+                                    Install TraceWiki skill for claude-code, codex, opencode;
+                                    --with-mcp also writes MCP server config (optional)
+  uninstall [--agents ...]          Remove only unchanged installed skill/config entries (keep user edits)
   doctor [--json]                   Check environment, adapters, state, budget, privacy
   status [--json]                   Show capture, pages, review, freshness, budget status
   config show|set|edit              Inspect or update effective config
@@ -484,15 +486,17 @@ Commands:
       agents,
       name: optString(options, 'name') || 'tracewiki',
       dryRun: optBool(options, 'dry-run'),
+      withMcp: optBool(options, 'with-mcp'),
       clientHome: optString(options, 'client-home') || undefined,
     });
     if (!res.ok) process.exitCode = 1;
     if (asJson) { outJson(res); return; }
     for (const c of res.changes) {
-      out(`${c.status}: ${c.client} ${c.file} ${c.pointer || ''}`);
+      out(`${c.status}: ${c.kind || 'mcp'} ${c.client} ${c.file} ${c.pointer || ''}`.trimEnd());
       if (res.dry_run && c.diff) out(c.diff);
       if (c.status === 'error') out(`! ${c.code}: ${c.message}`);
     }
+    if (!res.with_mcp) out('skill installed (MCP config not touched; pass --with-mcp to also configure the read-only MCP server)');
     if (res.manifest) out(`manifest: ${res.manifest}`);
     return;
   }
@@ -501,7 +505,10 @@ Commands:
     const res = uninstallIntegrations({ root, agents, clientHome: optString(options, 'client-home') || undefined, dryRun: optBool(options, 'dry-run') });
     if (!res.ok) process.exitCode = 1;
     if (asJson) { outJson(res); return; }
-    for (const r of res.results) out(`${r.status}: ${r.client} ${r.file}${r.pointer ? ` ${r.pointer}` : ''}`);
+    for (const r of res.results) {
+      out(`${r.status}: ${r.kind || 'mcp'} ${r.client} ${r.file}${r.pointer ? ` ${r.pointer}` : ''}`);
+      if (r.status === 'error' || r.status === 'UNINSTALL_MODIFIED') out(`! ${r.code ? `${r.code}: ` : ''}${r.message || ''}`);
+    }
     return;
   }
   ensureInitialized(root);
