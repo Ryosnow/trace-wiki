@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   initHome, mustCli, runCli, tempDir, writeFixture, approveAndApply, rememberApplied, ingestApplied, readJson,
 } from './harness.ts';
+import { sha256Hex } from '../src/util/ids.ts';
 
 test('M1: remember creates proposal; approve/apply writes memory; search/recall/get/context obey layer and freshness rules', (t) => {
   const home = initHome(t);
@@ -158,4 +159,26 @@ test('review list/show/diff and lint/reindex basics', (t) => {
   assert.match(idx, /layer=memory \| source_type=manual \| scope=project/);
   const log = mustCli(home, ['wiki', 'log', '--json']).json();
   assert.ok(log.lines.some((l: string) => l.includes(p.operation_id)));
+});
+
+test('apply synchronizes wiki/log.md after_sha256 with the attributed page content', (t) => {
+  const home = initHome(t);
+  const p = mustCli(home, ['remember', 'log after hash 应与实际落盘页面一致。', '--type', 'pitfall', '--project', 'demo', '--title', 'Log hash sync', '--json']).json();
+  const prop = readJson(path.join(home, '.tracewiki/proposals', `${p.proposal_id}.json`));
+  const pageEntry = prop.files.find((f: any) => f.path.startsWith('wiki/memory/pitfalls/'));
+  assert.ok(pageEntry);
+  const originalLogEntry = prop.files.find((f: any) => f.path === 'wiki/log.md');
+  const originalAfterHash = /after_sha256=([0-9a-f]{12})/.exec(originalLogEntry.after)![1];
+  const appr = mustCli(home, ['review', 'approve', p.proposal_id, '--yes', '--json']).json();
+  mustCli(home, ['review', 'apply', p.proposal_id, '--approval', appr.approval_id, '--json']);
+  const pageText = fs.readFileSync(path.join(home, pageEntry.path), 'utf8');
+  assert.match(pageText, /^approved_by: user:local$/m);
+  assert.match(pageText, new RegExp(`^approval_id: ${appr.approval_id}$`, 'm'));
+  const actualHash = sha256Hex(pageText).slice(0, 12);
+  assert.notEqual(actualHash, originalAfterHash, 'attribution should change the page hash');
+  const log = fs.readFileSync(path.join(home, 'wiki/log.md'), 'utf8');
+  const line = log.split('\n').find((l) => l.split(' | ').includes(`operation=${p.operation_id}`));
+  assert.ok(line, 'log line for operation should exist');
+  const token = line.split(' | ').find((part) => part.startsWith('after_sha256='));
+  assert.equal(token, `after_sha256=${actualHash}`);
 });

@@ -565,12 +565,43 @@ function validateAfterFiles(root: string, proposal: Proposal, files: ProposalFil
 }
 
 function applyApprovalAttribution(proposal: Proposal, approval: Approval): ProposalFile[] {
-  return proposal.files.map((f) => {
+  const attributed = proposal.files.map((f) => {
     if (!isProposalPagePath(f) || f.after === null) return f;
     const parsed = parseFrontmatter(f.after);
     parsed.data.approved_by = approval.actor;
     parsed.data.approval_id = approval.approval_id;
     return { ...f, after: stringifyFrontmatter(parsed.data, parsed.body) };
+  });
+  return syncLogAfterHashes(proposal, attributed);
+}
+
+function syncLogAfterHashes(proposal: Proposal, files: ProposalFile[]): ProposalFile[] {
+  const targetRel = pagePathForId(proposal.target_page_id);
+  const target = files.find((f) => f.path === targetRel && f.after !== null)
+    || files.find((f) => isProposalPagePath(f) && f.after !== null);
+  if (!target || target.after === null) return files;
+  const afterHash12 = sha256Hex(target.after).slice(0, 12);
+  return files.map((f) => {
+    if (f.path !== 'wiki/log.md' || f.after === null) return f;
+    let changed = false;
+    const lines = f.after.split('\n').map((line) => {
+      const parts = line.split(' | ');
+      if (!parts.includes(`operation=${proposal.operation_id}`)) return line;
+      let found = false;
+      const nextParts = parts.map((part) => {
+        if (!part.startsWith('after_sha256=')) return part;
+        found = true;
+        if (part === `after_sha256=${afterHash12}`) return part;
+        changed = true;
+        return `after_sha256=${afterHash12}`;
+      });
+      if (!found) {
+        changed = true;
+        nextParts.push(`after_sha256=${afterHash12}`);
+      }
+      return nextParts.join(' | ');
+    });
+    return changed ? { ...f, after: lines.join('\n') } : f;
   });
 }
 

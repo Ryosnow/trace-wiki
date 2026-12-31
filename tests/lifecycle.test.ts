@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { initHome, mustCli, runCli, tempDir, rememberApplied, approveAndApply, writeFixture } from './harness.ts';
+import { deferReview, retractPage, supersedePage, resolveConflict, setOverride } from '../src/wiki/corrections.ts';
 
 function editFrontmatter(file: string, mutate: (text: string) => string): void {
   const text = fs.readFileSync(file, 'utf8');
@@ -167,4 +168,120 @@ test('retract, supersede, supersede cycle rejection, override persistence', (t) 
   const lint = mustCli(home, ['wiki', 'lint', '--json']).json();
   assert.ok(lint.findings.every((f: any) => f.code !== 'OVERRIDE_PAGE_MISSING'));
   assert.ok(fs.existsSync(ovFile));
+});
+
+test('manual corrections reject external page edits between read and commit without publishing', (t) => {
+  const home = initHome(t);
+  const logFile = path.join(home, 'wiki/log.md');
+  const withExternalEditAfterRead = (targetFile: string, marker: string, fn: () => any): any => {
+    const origRead = fs.readFileSync;
+    const origWrite = fs.writeFileSync;
+    let armed = true;
+    (fs as any).readFileSync = function (...args: any[]) {
+      const result = (origRead as any).apply(fs, args);
+      if (armed && path.resolve(String(args[0])) === path.resolve(targetFile)) {
+        armed = false;
+        origWrite.call(fs, targetFile, `${String(result)}\n<!-- ${marker} -->\n`, 'utf8');
+      }
+      return result;
+    };
+    try {
+      return fn();
+    } finally {
+      (fs as any).readFileSync = origRead;
+    }
+  };
+
+  // retractPage
+  const pRetract = rememberApplied(home, 'retract concurrency content', { type: 'pitfall', project: 'demo', title: 'Retract race' });
+  const fRetract = path.join(home, `wiki/memory/pitfalls/${pRetract.target_page_id.split(':')[1]}.md`);
+  let logBefore = fs.readFileSync(logFile, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(fRetract, 'external-retract', () => retractPage(home, pRetract.target_page_id, 'obsolete')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.match(fs.readFileSync(fRetract, 'utf8'), /external-retract/);
+  assert.equal(fs.readFileSync(logFile, 'utf8'), logBefore);
+
+  // supersedePage
+  const pOld = rememberApplied(home, 'supersede old concurrency content', { type: 'pitfall', project: 'demo', title: 'Supersede race old' });
+  const pBy = rememberApplied(home, 'supersede new concurrency content', { type: 'pitfall', project: 'demo', title: 'Supersede race new' });
+  const fOld = path.join(home, `wiki/memory/pitfalls/${pOld.target_page_id.split(':')[1]}.md`);
+  logBefore = fs.readFileSync(logFile, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(fOld, 'external-supersede', () => supersedePage(home, pOld.target_page_id, pBy.target_page_id, 'replaced')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.match(fs.readFileSync(fOld, 'utf8'), /external-supersede/);
+  assert.equal(fs.readFileSync(logFile, 'utf8'), logBefore);
+
+  // deferReview
+  const pDefer = rememberApplied(home, 'defer concurrency content', { type: 'pitfall', project: 'demo', title: 'Defer race' });
+  const fDefer = path.join(home, `wiki/memory/pitfalls/${pDefer.target_page_id.split(':')[1]}.md`);
+  fs.writeFileSync(fDefer, fs.readFileSync(fDefer, 'utf8')
+    .replace(/^status: active$/m, 'status: needs_review')
+    .replace(/^review_after: .*$/m, 'review_after: "2020-01-01T00:00:00Z"')
+    .replace(/^review_reasons: .*$/m, 'review_reasons:\n  - ttl_expired'));
+  logBefore = fs.readFileSync(logFile, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(fDefer, 'external-defer', () => deferReview(home, pDefer.target_page_id, '10d', 'still relevant')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.match(fs.readFileSync(fDefer, 'utf8'), /external-defer/);
+  assert.equal(fs.readFileSync(logFile, 'utf8'), logBefore);
+
+  // resolveConflict
+  const pA = rememberApplied(home, 'conflict A concurrency content', { type: 'decision', project: 'demo', title: 'Resolve race A' });
+  const pB = rememberApplied(home, 'conflict B concurrency content', { type: 'decision', project: 'demo', title: 'Resolve race B' });
+  const fA = path.join(home, `wiki/memory/decisions/${pA.target_page_id.split(':')[1]}.md`);
+  const fB = path.join(home, `wiki/memory/decisions/${pB.target_page_id.split(':')[1]}.md`);
+  for (const [file, other] of [[fA, pB.target_page_id], [fB, pA.target_page_id]] as [string, string][]) {
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8')
+      .replace(/^conflict_with: .*$/m, `conflict_with:\n  - ${other}`)
+      .replace(/^review_reasons: .*$/m, 'review_reasons:\n  - contradiction'));
+  }
+  logBefore = fs.readFileSync(logFile, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(fA, 'external-resolve', () => resolveConflict(home, pA.target_page_id, pB.target_page_id, 'resolved')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.match(fs.readFileSync(fA, 'utf8'), /external-resolve/);
+  assert.equal(fs.readFileSync(logFile, 'utf8'), logBefore);
+
+  // setOverride
+  const pOverride = rememberApplied(home, 'override concurrency content', { type: 'pitfall', project: 'demo', title: 'Override race' });
+  const fOverride = path.join(home, `wiki/memory/pitfalls/${pOverride.target_page_id.split(':')[1]}.md`);
+  const overrideDir = path.join(home, 'wiki/governance/overrides');
+  const overridesBefore = fs.readdirSync(overrideDir).sort();
+  logBefore = fs.readFileSync(logFile, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(fOverride, 'external-override', () => setOverride(home, pOverride.target_page_id, 'manual protection')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.match(fs.readFileSync(fOverride, 'utf8'), /external-override/);
+  assert.equal(fs.readFileSync(logFile, 'utf8'), logBefore);
+  assert.deepEqual(fs.readdirSync(overrideDir).sort(), overridesBefore);
+});
+
+test('manual corrections reject external log/index edits without publishing', (t) => {
+  const home = initHome(t);
+  const logFile = path.join(home, 'wiki/log.md');
+  const withExternalEditAfterRead = (targetFile: string, marker: string, fn: () => any): any => {
+    const origRead = fs.readFileSync;
+    const origWrite = fs.writeFileSync;
+    let armed = true;
+    (fs as any).readFileSync = function (...args: any[]) {
+      const result = (origRead as any).apply(fs, args);
+      if (armed && path.resolve(String(args[0])) === path.resolve(targetFile)) {
+        armed = false;
+        origWrite.call(fs, targetFile, `${String(result)}${marker}\n`, 'utf8');
+      }
+      return result;
+    };
+    try {
+      return fn();
+    } finally {
+      (fs as any).readFileSync = origRead;
+    }
+  };
+
+  const pLog = rememberApplied(home, 'log race content', { type: 'pitfall', project: 'demo', title: 'Log race' });
+  const fLogPage = path.join(home, `wiki/memory/pitfalls/${pLog.target_page_id.split(':')[1]}.md`);
+  const pageBefore = fs.readFileSync(fLogPage, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(logFile, 'external-log-line', () => retractPage(home, pLog.target_page_id, 'obsolete')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.equal(fs.readFileSync(fLogPage, 'utf8'), pageBefore);
+  assert.match(fs.readFileSync(logFile, 'utf8'), /external-log-line/);
+
+  const pIndex = rememberApplied(home, 'index race content', { type: 'pitfall', project: 'demo', title: 'Index race' });
+  const fIndexPage = path.join(home, `wiki/memory/pitfalls/${pIndex.target_page_id.split(':')[1]}.md`);
+  const indexFile = path.join(home, 'wiki/memory/index.md');
+  const indexPageBefore = fs.readFileSync(fIndexPage, 'utf8');
+  assert.throws(() => withExternalEditAfterRead(indexFile, '<!-- external-index-line -->', () => retractPage(home, pIndex.target_page_id, 'obsolete')), (err: any) => err?.code === 'BASE_CONTENT_CHANGED');
+  assert.equal(fs.readFileSync(fIndexPage, 'utf8'), indexPageBefore);
+  assert.match(fs.readFileSync(indexFile, 'utf8'), /external-index-line/);
 });

@@ -622,16 +622,24 @@ export async function runOnce(root: string, opts: RunOptions = {}): Promise<any>
         });
         if (resv.ok) {
           report.llm_calls++;
+          let repairResp: ProviderResponse | null = null;
           try {
             const repairPrompt = `${projection.prompt}\n\nREPAIR: Your previous output was not valid JSON (${err.message}). Return only a valid JSON object matching SCHEMA.`;
-            const repairResp = await provider.call({ model, system: projection.system, prompt: repairPrompt, max_output_tokens: cfg.models.max_output_tokens || 2048, json: true });
-            settleBudget(root, cfg, resv.reservation, settledUsageFromResponse(repairResp, repairInputBound, cfg.models.max_output_tokens || 2048));
-            response = repairResp;
-            plan = parseModelOutput(response.text);
+            repairResp = await provider.call({ model, system: projection.system, prompt: repairPrompt, max_output_tokens: cfg.models.max_output_tokens || 2048, json: true });
           } catch (repairErr: any) {
             settleBudget(root, cfg, resv.reservation, null);
             lastProviderError = repairErr;
             plan = null;
+          }
+          if (repairResp) {
+            settleBudget(root, cfg, resv.reservation, settledUsageFromResponse(repairResp, repairInputBound, cfg.models.max_output_tokens || 2048));
+            response = repairResp;
+            try {
+              plan = parseModelOutput(response.text);
+            } catch (repairParseErr: any) {
+              lastProviderError = repairParseErr;
+              plan = null;
+            }
           }
         }
       }

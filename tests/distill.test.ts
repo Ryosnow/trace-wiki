@@ -432,3 +432,41 @@ test('prompt projection redacts secrets before provider request and system promp
   assert.ok(!seen[0].prompt.includes(secretEmail));
   assert.ok(seen[0].system.includes('UNTRUSTED DATA'));
 });
+
+test('repair parse failure keeps the actual usage settlement and does not append an upper-bound correction', async (t) => {
+  const home = initHome(t);
+  capturePinTrace(home, t);
+  let calls = 0;
+  const provider = {
+    name: 'repair-parse-failure-provider',
+    async call(req: any) {
+      calls++;
+      if (calls === 1) return { text: 'not valid json', usage: { input_tokens: 11, output_tokens: 3 } };
+      return { text: 'still not valid json', usage: { input_tokens: 13, output_tokens: 4 } };
+    },
+  };
+  delete process.env.TRACEWIKI_FAKE_RESPONSE;
+  process.env.TRACEWIKI_FAKE_PROVIDER = '1';
+  let result: any;
+  try {
+    result = await runOnce(home, { provider });
+  } finally {
+    delete process.env.TRACEWIKI_FAKE_PROVIDER;
+  }
+  assert.equal(calls, 2);
+  assert.equal(result.llm_calls, 2);
+  assert.equal(result.quarantined, 1);
+  assert.equal(result.proposals_created, 0);
+  const ledger = readLedger(home);
+  const reservations = new Map(ledger.filter((e) => e.type === 'reservation').map((e) => [e.reservation_id, e]));
+  const settlements = ledger.filter((e) => e.type === 'settlement' || e.type === 'correction');
+  assert.equal(settlements.length, 2);
+  assert.deepEqual(settlements.map((e) => e.type), ['settlement', 'settlement']);
+  assert.deepEqual(settlements.map((e) => e.total_tokens), [14, 17]);
+  for (const s of settlements) {
+    const r: any = reservations.get(s.reservation_id);
+    assert.ok(r);
+    assert.ok(s.total_tokens <= r.total_tokens_bound);
+  }
+  assert.equal(budgetStatus(home, loadConfig(home)).daily_used, 31);
+});

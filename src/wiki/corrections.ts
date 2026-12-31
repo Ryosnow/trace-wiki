@@ -2,19 +2,26 @@ import { TraceWikiError } from '../util/errors.ts';
 import { sha256Hex, newOperationId, newOverrideId } from '../util/ids.ts';
 import { nowIso, parseDurationMs } from '../util/time.ts';
 import { loadConfig } from '../config/config.ts';
-import { commitFileSet, recoverJournals } from './transaction.ts';
+import { baseFileFor, commitFileSet, recoverJournals } from './transaction.ts';
+import type { BaseFile } from './transaction.ts';
 import { readPageFile, buildLayerIndexContent, readLog, appendLogOperation, formatLogLine } from './store.ts';
 import { stringifyFrontmatter } from './frontmatter.ts';
 import type { PageData } from './schema.ts';
 import { evaluateFreshness } from './lifecycle.ts';
 import { openState, closeState } from '../state/db.ts';
 
-function commitPageMutation(root: string, page: { relPath: string; data: PageData; body: string }, nextData: PageData, opts: { kind: string; op: string; logFields: Record<string, any>; actor?: string; extraFiles?: { path: string; after: string; mode?: number }[] }): any {
+function baseFromLoadedPage(page: { relPath: string; sha256: string }): BaseFile {
+  return { path: page.relPath, existed: true, sha256: page.sha256, mode: null };
+}
+
+function commitPageMutation(root: string, page: { relPath: string; data: PageData; body: string; sha256: string }, nextData: PageData, opts: { kind: string; op: string; logFields: Record<string, any>; actor?: string; extraFiles?: { path: string; after: string; mode?: number }[] }): any {
   const cfg = loadConfig(root);
   const now = nowIso();
   const rel = page.relPath;
   const afterPage = stringifyFrontmatter(nextData, page.body);
   const indexRel = `wiki/${nextData.layer}/index.md`;
+  const indexBase = baseFileFor(root, indexRel);
+  const logBase = baseFileFor(root, 'wiki/log.md');
   const overlay = new Map<string, PageData>([[rel, nextData]]);
   const indexAfter = buildLayerIndexContent(root, nextData.layer, overlay);
   const logBefore = readLog(root);
@@ -30,11 +37,18 @@ function commitPageMutation(root: string, page: { relPath: string; data: PageDat
     ...opts.logFields,
   });
   const logAfter = appendLogOperation(logBefore, logLine, opId);
+  const extraFiles = opts.extraFiles || [];
+  const expectedBaseFiles: BaseFile[] = [
+    baseFromLoadedPage(page),
+    indexBase,
+    logBase,
+    ...extraFiles.map((f) => baseFileFor(root, f.path)),
+  ];
   const files = [
     { path: rel, after: afterPage, mode: 0o644 },
     { path: indexRel, after: indexAfter, mode: 0o644 },
     { path: 'wiki/log.md', after: logAfter, mode: 0o644 },
-    ...(opts.extraFiles || []),
+    ...extraFiles,
   ];
   const res = commitFileSet({
     root,
@@ -44,6 +58,7 @@ function commitPageMutation(root: string, page: { relPath: string; data: PageDat
     mode: cfg.policy.mode,
     targetPageId: nextData.id,
     files,
+    expectedBaseFiles,
   });
   return { operation_id: opId, ...res };
 }
@@ -177,6 +192,7 @@ export function resolveConflict(root: string, pageId: string, otherId: string, n
   if (nextB.status === 'needs_review' && !evalB.stale && nextB.review_reasons.length === 0) nextB.status = 'active';
   const cfg = loadConfig(root);
   const opId = newOperationId();
+  const logBase = baseFileFor(root, 'wiki/log.md');
   const logBefore = readLog(root);
   const logLine = formatLogLine({ timestamp: now, op: 'resolve_conflict', operation: opId, proposal_revision: 1, page: a.relPath.replace(/^wiki\//, ''), conflict_with: otherId, reason: note || 'resolved', result: 'applied' });
   const logAfter = appendLogOperation(logBefore, logLine, opId);
@@ -187,10 +203,17 @@ export function resolveConflict(root: string, pageId: string, otherId: string, n
   ];
   const layers = new Set([nextA.layer, nextB.layer]);
   const overlay = new Map<string, PageData>([[a.relPath, nextA], [b.relPath, nextB]]);
+  const expectedBaseFiles: BaseFile[] = [
+    baseFromLoadedPage(a),
+    baseFromLoadedPage(b),
+    logBase,
+  ];
   for (const layer of layers) {
-    files.push({ path: `wiki/${layer}/index.md`, after: buildLayerIndexContent(root, layer, overlay), mode: 0o644 });
+    const indexRel = `wiki/${layer}/index.md`;
+    expectedBaseFiles.push(baseFileFor(root, indexRel));
+    files.push({ path: indexRel, after: buildLayerIndexContent(root, layer, overlay), mode: 0o644 });
   }
-  const res = commitFileSet({ root, operationId: opId, kind: 'resolve_conflict', actor: 'user:local', mode: cfg.policy.mode, targetPageId: pageId, files });
+  const res = commitFileSet({ root, operationId: opId, kind: 'resolve_conflict', actor: 'user:local', mode: cfg.policy.mode, targetPageId: pageId, files, expectedBaseFiles });
   return { operation_id: opId, ...res };
 }
 
@@ -214,6 +237,8 @@ export function setOverride(root: string, pageId: string, reason: string, scope 
   const rel = `wiki/governance/overrides/${overrideId}.json`;
   const cfg = loadConfig(root);
   const opId = newOperationId();
+  const logBase = baseFileFor(root, 'wiki/log.md');
+  const overrideBase = baseFileFor(root, rel);
   const logBefore = readLog(root);
   const logLine = formatLogLine({ timestamp: now, op: 'override', operation: opId, proposal_revision: 1, page: page.relPath.replace(/^wiki\//, ''), override: overrideId, reason: reason || '', result: 'applied' });
   const logAfter = appendLogOperation(logBefore, logLine, opId);
@@ -227,6 +252,11 @@ export function setOverride(root: string, pageId: string, reason: string, scope 
     files: [
       { path: rel, after: JSON.stringify(record, null, 2) + '\n', mode: 0o644 },
       { path: 'wiki/log.md', after: logAfter, mode: 0o644 },
+    ],
+    expectedBaseFiles: [
+      baseFromLoadedPage(page),
+      logBase,
+      overrideBase,
     ],
   });
   // SQLite override projection is rebuildable.

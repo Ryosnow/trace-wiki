@@ -15,12 +15,20 @@
 7. **Git 提交范围与失败处理**：`git commit` 追加 pathspec `-- <transaction paths>`，只提交本次事务文件，不吞并无关暂存改动；Git 失败时 journal 保持 `committed` 并记录 `git_error`，`doctor` 以 `GIT_COMMIT_FAILED` 非零告警，修复后恢复流程重试并 finalize。
 8. **TTL defer 收紧**：仅当页面当前 `review_after` 确实过期且 `review_reasons` 非空且只含 `ttl_expired` 时才允许 defer，不能再把无原因的 `needs_review` 页面拉回 `active`。
 
+## Round 2 评审修复（Cursor Round 2 P2）
+
+已修复并补充回归测试：
+
+1. **apply 时同步 log after_sha256**：`applyProposal` 在回填 `approved_by`/`approval_id` 后重算目标页最终内容 hash，并在同一事务的 `wiki/log.md` 待发布内容中替换对应 operation 行的 `after_sha256`，使落盘 log 行与实际目标页 sha256 前 12 位一致。
+2. **人工纠错写路径 base 校验**：`deferReview`/`retractPage`/`supersedePage`/`resolveConflict`/`setOverride` 在读取页面、log、分层 index（及 override 路径）时记录 `existed/sha256` 作为 `expectedBaseFiles` 传入 `commitFileSet`；writer 锁内重新校验，外部修改导致 `BASE_CONTENT_CHANGED` 时直接抛错且不发布页面、index、log 或 override 文件。
+3. **repair 解析失败不重复结算**：repair 调用仅在 `provider.call` 本身失败时按 `null`（预留上界）结算；`parseModelOutput` 移出 provider 调用的 try/catch，解析失败保留已按真实 usage 写入的 settlement，不再追加第二条上界 `correction`。
+
 ## 已落实的关键不变量
 
 - **逻辑身份与幂等**：`candidate_id` 使用 `UUIDv5(install_id, trace:anchor:rule)`；`operation_id` 对 trace 候选由 `UUIDv5(install_id, candidate_id:revision:action:target)` 生成，人工操作为首次排队随机 ID；`proposal_revision` 与 `proposal_sha256` 独立记录在 proposal 文件与 SQLite 投影中。
 - **单写锁 + journal**：`acquireWriterLock` 使用 `O_EXCL` 锁文件，5 秒超时返回 `WIKI_BUSY`，可回收死 pid 锁，并在创建锁文件后等待协作式 reader marker 排空（超时同样返回 `WIKI_BUSY`）。提交顺序为 prepared 内容副本/fsync → 原子 rename 发布 → after hash 校验 → committed → Git commit（`TraceWiki-Operation` trailer，限定 pathspec）→ SQLite upsert → finalized；Git 失败保持 committed 并由 `doctor` 报告 `GIT_COMMIT_FAILED`。支持 `TRACEWIKI_FAILPOINT=after_prepared|mid_publish|after_committed|after_git|before_finalize` 的真实 SIGKILL 测试。
 - **恢复**：prepared 若全部为 before、混合 before/after 均重放 after；任一文件为未知 hash 时隔离并返回 `EXTERNAL_EDIT_CONFLICT`，不覆盖人工内容；after 副本缺失/hash 不符报 `JOURNAL_CORRUPT`；committed 只做 Git/SQLite 对账与 finalize，并按 operation trailer 去重；恢复会同步更新私有 proposal/approval 文件，使 approval 保持单次语义。
-- **base hash 与人工编辑**：proposal 记录目标页、冲突对端（预留字段）、分层 index、log 的 `existed/sha256/mode`；`commitFileSet` 在 writer 锁内、恢复之后、写盘之前重新比对，冲突返回 `BASE_CONTENT_CHANGED` 并保留 proposal，不写主 Wiki。
+- **base hash 与人工编辑**：proposal 记录目标页、冲突对端（预留字段）、分层 index、log 的 `existed/sha256/mode`；人工纠错/override 写路径也在读取时记录页面、log、index（及 override 文件）base 并传入 `expectedBaseFiles`。`commitFileSet` 在 writer 锁内、恢复之后、写盘之前重新比对，冲突返回 `BASE_CONTENT_CHANGED`；proposal 路径保留 pending proposal，人工路径直接失败且不写主 Wiki。
 - **可重建边界**：Markdown 是正文权威；`.tracewiki/promises` 与 private store 保存 proposal/outcome/manual/doc 记录；sealed manifest + events/raw 副本用于重建 SQLite 事件、source 游标与去重；`wiki/governance/overrides/*.json` 随 Wiki 版本化；`budget-ledger.jsonl` 是预算权威。删除 `state.sqlite` 后搜索、override、预算与 distill 幂等（outcome 文件）仍工作（测试覆盖）。
 - **分层写入边界**：`source_type=doc` 只能直接进 knowledge；trace writer 只能生成 `layer=memory, source_type=trace` 的 proposal；knowledge 的 `source_type=trace` 需 `promoted_from`；模型输出 `target_layer=knowledge` 或非 memory 类型直接 `LAYER_VIOLATION` 隔离。`remember`/`ingest` 同样拒绝越层类型。
 - **P0 事实与批准边界**：MVP 中 trace distill 的自动生成结论统一降为 `hypothesis`（decision 页仍为 `decision`），不自动生成窄范围 `fact`，全部 proposal 强制 `requires_review=true, eligible_auto=false`；模型输出中的 `verified_by/approved_by/requires_review/claim_type=fact` 被忽略/覆盖。approval 只由本地 CLI 生成，绑定 operation/proposal revision/proposal hash/base files/action/uid/过期时间/单次 nonce；修改任何绑定字段或 base 都拒绝。
@@ -89,7 +97,7 @@
 ### Round 1 之后仍保留的限制
 - MCP `wiki_status` 不按项目过滤计数/聚合（无正文泄漏，但能看到其他项目页面数量）。
 - Git 失败 journal 保持 `committed` 需运行 `doctor`（或其他写路径/recover）重试后才会 `finalized`；失败期间 proposal/approval 私有状态可能已标记 applied/consumed，SQLite 对账延迟到重试成功。
-- `approved_by`/`approval_id` 仅在 apply 时注入实际发布内容，proposal 文件自身的 `files[].after` 仍保持批准时哈希内容（用于 approval 绑定校验），因此 `review show/diff` 不显示回填的两个字段。
+- `approved_by`/`approval_id` 仅在 apply 时注入实际发布内容，proposal 文件自身的 `files[].after` 仍保持批准时哈希内容（用于 approval 绑定校验），因此 `review show/diff` 不显示回填的两个字段；实际落盘的 `wiki/log.md` 对应行 `after_sha256` 已在同一 apply 事务内同步为最终页面 hash。
 - 读锁仅作用于 wiki 页面读取；SQLite/trace source 读取不参与该文件锁。
 
 ## 后续计划
