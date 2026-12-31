@@ -1,0 +1,16 @@
+{
+  "name": "tracewiki",
+  "version": "0.1.0",
+  "description": "TraceWiki: local two-layer LLM wiki (knowledge + memory) driven by agent traces",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "tracewiki": "bin/tracewiki"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}

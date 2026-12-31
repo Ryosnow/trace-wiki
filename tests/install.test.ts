@@ -1,0 +1,133 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { initHome, mustCli, runCli, tempDir, readJson } from './harness.ts';
+
+function setupClientHome(t: any): { home: string; files: Record<string, string> } {
+  const home = path.join(tempDir(t, 'tracewiki-clienthome-'), 'home with space');
+  const claude = path.join(home, '.claude.json');
+  const codex = path.join(home, '.codex', 'config.toml');
+  const opencode = path.join(home, '.config', 'opencode', 'opencode.json');
+  fs.mkdirSync(path.dirname(codex), { recursive: true });
+  fs.mkdirSync(path.dirname(opencode), { recursive: true });
+  fs.writeFileSync(claude, JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'other' } } }, null, 2) + '\n');
+  fs.writeFileSync(codex, 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\n');
+  fs.writeFileSync(opencode, JSON.stringify({ theme: 'x', mcp: { servers: { other: { type: 'local', command: ['other'] } } } }, null, 2) + '\n');
+  return { home, files: { claude, codex, opencode } };
+}
+
+test('install generates idempotent client-specific configs with absolute paths, dry-run and manifest', (t) => {
+  const root = initHome(t);
+  const { home, files } = setupClientHome(t);
+  const origClaude = fs.readFileSync(files.claude, 'utf8');
+  const origCodex = fs.readFileSync(files.codex, 'utf8');
+  const origOpencode = fs.readFileSync(files.opencode, 'utf8');
+  // dry run writes nothing
+  const dry = mustCli(root, ['install', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--dry-run', '--json']).json();
+  assert.equal(dry.dry_run, true);
+  assert.equal(dry.changes.length, 3);
+  assert.ok(dry.changes.every((c: any) => c.status === 'dry-run' && c.diff.includes('tracewiki')));
+  assert.equal(fs.readFileSync(files.claude, 'utf8'), origClaude);
+  assert.equal(fs.existsSync(path.join(root, 'install-manifest.json')), false);
+  // real install
+  const inst = mustCli(root, ['install', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--json']).json();
+  assert.equal(inst.ok, true);
+  assert.equal(inst.changes.length, 3);
+  const claude = JSON.parse(fs.readFileSync(files.claude, 'utf8'));
+  assert.equal(claude.theme, 'dark');
+  assert.deepEqual(claude.mcpServers.other, { command: 'other' });
+  const entry = claude.mcpServers.tracewiki;
+  assert.ok(path.isAbsolute(entry.command));
+  assert.ok(fs.existsSync(entry.command));
+  assert.ok(entry.args.includes('mcp'));
+  assert.ok(entry.args.includes('--root'));
+  assert.equal(entry.args[entry.args.indexOf('--root') + 1], path.resolve(root));
+  const codexText = fs.readFileSync(files.codex, 'utf8');
+  assert.match(codexText, /model = "o3"/);
+  assert.match(codexText, /\[mcp_servers\.other\]/);
+  assert.match(codexText, /\[mcp_servers\.tracewiki\]/);
+  assert.match(codexText, /command = /);
+  assert.match(codexText, /args = \[/);
+  assert.ok(codexText.includes('--root'));
+  const oc = JSON.parse(fs.readFileSync(files.opencode, 'utf8'));
+  assert.equal(oc.theme, 'x');
+  assert.deepEqual(oc.mcp.servers.other, { type: 'local', command: ['other'] });
+  assert.equal(oc.mcp.servers.tracewiki.type, 'local');
+  assert.equal(Array.isArray(oc.mcp.servers.tracewiki.command), true);
+  assert.ok(oc.mcp.servers.tracewiki.command.includes(path.resolve(root)));
+  const manifest = readJson(path.join(root, 'install-manifest.json'));
+  assert.equal(manifest.changes.length, 3);
+  for (const c of manifest.changes) {
+    assert.equal(typeof c.base_sha256, 'string');
+    assert.equal(typeof c.installed_sha256, 'string');
+    assert.ok(path.isAbsolute(c.file));
+  }
+  // Second install is idempotent.
+  const claudeHash = fs.readFileSync(files.claude, 'utf8');
+  const inst2 = mustCli(root, ['install', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--json']).json();
+  assert.ok(inst2.changes.every((c: any) => c.status === 'unchanged'));
+  assert.equal(fs.readFileSync(files.claude, 'utf8'), claudeHash);
+  const manifest2 = readJson(path.join(root, 'install-manifest.json'));
+  assert.equal(manifest2.changes.length, 3);
+});
+
+test('uninstall removes only unchanged entries, preserves user edits, and keeps unrelated config', (t) => {
+  const root = initHome(t);
+  const { home, files } = setupClientHome(t);
+  mustCli(root, ['install', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--json']);
+  // User edits Claude config after install: uninstall must refuse to touch it.
+  const claude = JSON.parse(fs.readFileSync(files.claude, 'utf8'));
+  claude.userAdded = true;
+  fs.writeFileSync(files.claude, JSON.stringify(claude, null, 2) + '\n');
+  const un1 = runCli(root, ['uninstall', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--json']);
+  assert.notEqual(un1.status, 0);
+  const body1 = un1.json();
+  assert.equal(body1.ok, false);
+  const claudeRes = body1.results.find((r: any) => r.client === 'claude-code');
+  assert.equal(claudeRes.status, 'UNINSTALL_MODIFIED');
+  const claudeAfter = JSON.parse(fs.readFileSync(files.claude, 'utf8'));
+  assert.equal(claudeAfter.userAdded, true);
+  assert.ok(claudeAfter.mcpServers.tracewiki);
+  // Codex and OpenCode were unchanged and are removed; unrelated tables/fields remain.
+  const codexText = fs.readFileSync(files.codex, 'utf8');
+  assert.match(codexText, /model = "o3"/);
+  assert.match(codexText, /\[mcp_servers\.other\]/);
+  assert.ok(!codexText.includes('[mcp_servers.tracewiki]'));
+  const oc = JSON.parse(fs.readFileSync(files.opencode, 'utf8'));
+  assert.equal(oc.theme, 'x');
+  assert.deepEqual(oc.mcp.servers.other, { type: 'local', command: ['other'] });
+  assert.equal(oc.mcp.servers.tracewiki, undefined);
+  const manifest = readJson(path.join(root, 'install-manifest.json'));
+  assert.equal(manifest.changes.length, 1);
+  assert.equal(manifest.changes[0].client, 'claude-code');
+  // Wiki data intentionally remains.
+  assert.ok(fs.existsSync(path.join(root, 'wiki/log.md')));
+});
+
+test('uninstall on untouched installs restores unrelated fields and deletes newly created empty config', (t) => {
+  const root = initHome(t);
+  const { home, files } = setupClientHome(t);
+  const origClaude = JSON.parse(fs.readFileSync(files.claude, 'utf8'));
+  const origOpencode = JSON.parse(fs.readFileSync(files.opencode, 'utf8'));
+  // Also test a missing Claude config -> created on install, deleted on uninstall when empty.
+  fs.unlinkSync(files.claude);
+  mustCli(root, ['install', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--json']);
+  assert.ok(fs.existsSync(files.claude));
+  const un = mustCli(root, ['uninstall', '--agents', 'claude-code,codex,opencode', '--client-home', home, '--json']).json();
+  assert.equal(un.ok, true);
+  assert.equal(fs.existsSync(files.claude), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(files.opencode, 'utf8')), origOpencode);
+  const codexText = fs.readFileSync(files.codex, 'utf8');
+  assert.ok(!codexText.includes('tracewiki'));
+  assert.match(codexText, /\[mcp_servers\.other\]/);
+  // Clean install over existing claude config then uninstall preserves unrelated fields.
+  const home2 = path.join(tempDir(t, 'tracewiki-clienthome-'), 'home2');
+  fs.mkdirSync(home2, { recursive: true });
+  const claude2 = path.join(home2, '.claude.json');
+  fs.writeFileSync(claude2, JSON.stringify(origClaude, null, 2) + '\n');
+  const r2 = initHome(t);
+  mustCli(r2, ['install', '--agents', 'claude-code', '--client-home', home2, '--json']);
+  mustCli(r2, ['uninstall', '--agents', 'claude-code', '--client-home', home2, '--json']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(claude2, 'utf8')), origClaude);
+});
