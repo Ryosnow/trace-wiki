@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { loadConfig, configPath } from './config/config.ts';
 import { openState, closeState } from './state/db.ts';
-import { recoverJournals, journalRoot } from './wiki/transaction.ts';
+import { recoverJournals, listUnfinalizedJournals } from './wiki/transaction.ts';
 import { wikiPath } from './wiki/store.ts';
 import { discoverSourceFiles } from './capture/capture.ts';
 import { budgetStatus } from './distill/budget.ts';
@@ -54,7 +54,21 @@ export function runDoctor(root: string, opts: { skipPrivacy?: boolean; nowMs?: n
   }
   try {
     const rec = recoverJournals(root);
-    add({ name: 'journal', status: 'ok', message: rec.recovered.length ? `recovered ${rec.recovered.length} pending journal(s)` : 'no pending journal' });
+    const pending = listUnfinalizedJournals(root);
+    if (pending.length > 0) {
+      const gitError = pending.map((p) => p.journal.git_error).find(Boolean);
+      add({
+        name: 'journal',
+        status: 'error',
+        code: gitError ? 'GIT_COMMIT_FAILED' : 'JOURNAL_UNFINALIZED',
+        message: gitError
+          ? `git commit failed; journal remains committed and will retry: ${gitError}`
+          : `${pending.length} journal(s) remain unfinalized (operation ${pending[0].journal.operation_id})`,
+        details: { pending: pending.map((p) => ({ operation_id: p.journal.operation_id, state: p.journal.state, git_error: p.journal.git_error ?? null })) },
+      });
+    } else {
+      add({ name: 'journal', status: 'ok', message: rec.recovered.length ? `recovered ${rec.recovered.length} pending journal(s)` : 'no pending journal' });
+    }
   } catch (err: any) {
     add({ name: 'journal', status: 'error', code: err.code || 'JOURNAL_ERROR', message: err.message });
   }

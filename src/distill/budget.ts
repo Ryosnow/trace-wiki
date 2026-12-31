@@ -67,7 +67,10 @@ function computeLedger(entries: LedgerEntry[]): ComputedUsage {
   const settlements = new Map<string, LedgerEntry>();
   for (const e of entries) {
     if (e.type === 'reservation' && e.reservation_id) reservations.set(e.reservation_id, e as any);
-    else if (e.type === 'settlement' && e.reservation_id) settlements.set(e.reservation_id, e);
+    else if ((e.type === 'settlement' || e.type === 'correction') && e.reservation_id) {
+      // Latest settlement/correction row is the effective usage; history rows are never overwritten.
+      settlements.set(e.reservation_id, e);
+    }
   }
   return { reservations, settlements, calls: reservations.size };
 }
@@ -231,25 +234,51 @@ export function reserveBudget(root: string, cfg: any, req: ReserveRequest): { ok
   return { ok: true, reservation };
 }
 
-export function settleBudget(root: string, cfg: any, reservation: BudgetReservation, usage: BudgetUsage | null): LedgerEntry {
-  const nowStr = nowIso();
-  const u: BudgetUsage = usage
-    ? {
-      input_tokens: Number(usage.input_tokens ?? 0),
-      output_tokens: Number(usage.output_tokens ?? 0),
-      total_tokens: Number(usage.total_tokens ?? (Number(usage.input_tokens ?? 0) + Number(usage.output_tokens ?? 0))),
-      cost_usd: usage.cost_usd === undefined ? null : usage.cost_usd,
-      unknown_usage: !!usage.unknown_usage,
-    }
-    : {
-      input_tokens: reservation.input_tokens_bound,
-      output_tokens: reservation.output_tokens_bound,
-      total_tokens: reservation.total_tokens_bound,
-      cost_usd: reservation.cost_bound_usd,
+function boundedUsage(reservation: BudgetReservation, usage: BudgetUsage | null): BudgetUsage {
+  const inputBound = Math.max(0, Number(reservation.input_tokens_bound ?? 0));
+  const outputBound = Math.max(0, Number(reservation.output_tokens_bound ?? 0));
+  const totalBound = Math.max(0, Number(reservation.total_tokens_bound ?? (inputBound + outputBound)));
+  const costBound = reservation.cost_bound_usd === null || reservation.cost_bound_usd === undefined ? null : Number(reservation.cost_bound_usd);
+  if (!usage) {
+    return {
+      input_tokens: inputBound,
+      output_tokens: outputBound,
+      total_tokens: totalBound,
+      cost_usd: costBound,
       unknown_usage: true,
     };
-  const settlement = {
-    type: 'settlement',
+  }
+  let input = Math.max(0, Number(usage.input_tokens ?? 0));
+  let output = Math.max(0, Number(usage.output_tokens ?? 0));
+  const rawTotal = usage.total_tokens !== undefined && usage.total_tokens !== null ? Number(usage.total_tokens) : input + output;
+  let total = Number.isFinite(rawTotal) ? Math.max(0, rawTotal) : input + output;
+  input = Math.min(input, inputBound);
+  output = Math.min(output, outputBound);
+  total = Math.min(total, totalBound);
+  let cost = usage.cost_usd === undefined || usage.cost_usd === null ? null : Math.max(0, Number(usage.cost_usd));
+  if (cost !== null && !Number.isFinite(cost)) cost = costBound;
+  if (cost !== null && costBound !== null) cost = Math.min(cost, costBound);
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: total,
+    cost_usd: cost,
+    unknown_usage: !!usage.unknown_usage,
+  };
+}
+
+export function settleBudget(root: string, cfg: any, reservation: BudgetReservation, usage: BudgetUsage | null): LedgerEntry {
+  const nowStr = nowIso();
+  const u = boundedUsage(reservation, usage);
+  let alreadySettled = false;
+  try {
+    const computed = computeLedger(readLedger(root));
+    alreadySettled = computed.settlements.has(reservation.reservation_id);
+  } catch {
+    // Let append still proceed; ledger corruption will be surfaced to callers of budgetStatus.
+  }
+  const entry = {
+    type: alreadySettled ? 'correction' : 'settlement',
     reservation_id: reservation.reservation_id,
     created_at: nowStr,
     input_tokens: u.input_tokens,
@@ -258,8 +287,8 @@ export function settleBudget(root: string, cfg: any, reservation: BudgetReservat
     cost_usd: u.cost_usd,
     unknown_usage: u.unknown_usage,
   };
-  appendFileDurable(budgetLedgerPath(root), JSON.stringify(settlement) + '\n', 0o600);
-  return settlement;
+  appendFileDurable(budgetLedgerPath(root), JSON.stringify(entry) + '\n', 0o600);
+  return entry;
 }
 
 export function reconcileUnsettledReservations(root: string, cfg: any): number {

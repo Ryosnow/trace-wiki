@@ -389,6 +389,18 @@ function findProposalByOperation(root: string, operationId: string): Proposal | 
   return null;
 }
 
+function settledUsageFromResponse(response: ProviderResponse, inputBound: number, outputBound: number) {
+  if (!response.usage) return null;
+  const input = response.usage.input_tokens ?? inputBound;
+  const output = response.usage.output_tokens ?? outputBound;
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: response.usage.total_tokens ?? (input + output),
+    cost_usd: response.usage.cost_usd ?? null,
+  };
+}
+
 export async function runOnce(root: string, opts: RunOptions = {}): Promise<any> {
   const cfg = loadConfig(root);
   const nowMs = opts.nowMs ?? Date.now();
@@ -531,7 +543,10 @@ export async function runOnce(root: string, opts: RunOptions = {}): Promise<any>
         report.errors.push({ code: 'PROJECT_NOT_ALLOWED_FOR_CLOUD', candidate_id: candidate.candidate_id, project_id: pid || null });
         report.deferred++;
         appendDaemonLog(root, { event: 'privacy_project_blocked', candidate_id: candidate.candidate_id });
-        break;
+        // No project is approved at all: no later candidate can pass, stop the batch early.
+        // Otherwise skip only this candidate so later approved projects are still processed.
+        if (allowed.length === 0) break;
+        continue;
       }
     }
     if (!provider) provider = createProvider(root, cfg);
@@ -565,12 +580,7 @@ export async function runOnce(root: string, opts: RunOptions = {}): Promise<any>
       attempts++;
       try {
         response = await provider.call(promptReq);
-        settleBudget(root, cfg, resv.reservation, response.usage ? {
-          input_tokens: response.usage.input_tokens ?? inputBound,
-          output_tokens: response.usage.output_tokens ?? (cfg.models.max_output_tokens || 2048),
-          total_tokens: response.usage.total_tokens ?? ((response.usage.input_tokens ?? inputBound) + (response.usage.output_tokens ?? (cfg.models.max_output_tokens || 2048))),
-          cost_usd: response.usage.cost_usd ?? null,
-        } : null);
+        settleBudget(root, cfg, resv.reservation, settledUsageFromResponse(response, inputBound, cfg.models.max_output_tokens || 2048));
         lastProviderError = null;
         break;
       } catch (err: any) {
@@ -615,12 +625,7 @@ export async function runOnce(root: string, opts: RunOptions = {}): Promise<any>
           try {
             const repairPrompt = `${projection.prompt}\n\nREPAIR: Your previous output was not valid JSON (${err.message}). Return only a valid JSON object matching SCHEMA.`;
             const repairResp = await provider.call({ model, system: projection.system, prompt: repairPrompt, max_output_tokens: cfg.models.max_output_tokens || 2048, json: true });
-            settleBudget(root, cfg, resv.reservation, repairResp.usage ? {
-              input_tokens: repairResp.usage.input_tokens ?? repairInputBound,
-              output_tokens: repairResp.usage.output_tokens ?? (cfg.models.max_output_tokens || 2048),
-              total_tokens: repairResp.usage.total_tokens ?? 0,
-              cost_usd: repairResp.usage.cost_usd ?? null,
-            } : null);
+            settleBudget(root, cfg, resv.reservation, settledUsageFromResponse(repairResp, repairInputBound, cfg.models.max_output_tokens || 2048));
             response = repairResp;
             plan = parseModelOutput(response.text);
           } catch (repairErr: any) {

@@ -53,9 +53,17 @@ export function deferReview(root: string, pageId: string, until: string, reason:
   const page = readPageFile(root, `wiki/${guessLayer(pageId)}/${guessDir(pageId)}/${pageId.slice(pageId.indexOf(':') + 1)}.md`);
   const data = page.data;
   if (data.status === 'deprecated') throw new TraceWikiError('INVALID_STATE', 'deprecated page cannot be deferred');
-  const nonDeferrable = (data.review_reasons || []).filter((r: string) => r !== 'ttl_expired');
+  const reasons = Array.isArray(data.review_reasons) ? data.review_reasons : [];
+  const nonDeferrable = reasons.filter((r: string) => r !== 'ttl_expired');
   if (nonDeferrable.length > 0) {
     throw new TraceWikiError('CANNOT_DEFER', `review reasons cannot be deferred: ${nonDeferrable.join(', ')}`);
+  }
+  if (!reasons.includes('ttl_expired')) {
+    throw new TraceWikiError('CANNOT_DEFER', 'page has no ttl_expired review reason to defer');
+  }
+  const freshness = evaluateFreshness(page, nowMs);
+  if (!freshness.expired) {
+    throw new TraceWikiError('CANNOT_DEFER', 'page TTL is not currently expired');
   }
   let untilMs: number;
   if (/^\d+\s*[smhdw]$/.test(until.trim())) {

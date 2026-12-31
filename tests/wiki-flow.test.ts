@@ -27,6 +27,8 @@ test('M1: remember creates proposal; approve/apply writes memory; search/recall/
   assert.equal(page.layer, 'memory');
   assert.equal(page.claim_type, 'decision');
   assert.equal(page.freshness.state, 'fresh');
+  assert.equal(page.metadata.approved_by, 'user:local');
+  assert.equal(page.metadata.approval_id, appr.approval_id);
   assert.ok(page.metadata.sources[0].ref.startsWith('manual:op_'));
   assert.ok(fs.existsSync(path.join(home, '.tracewiki/manual', `${p.operation_id}.json`)));
   // search default both layers, recall memory only.

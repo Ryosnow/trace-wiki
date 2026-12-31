@@ -5,12 +5,21 @@ import { searchWiki, buildContext, getPage } from '../search/search.ts';
 import { getStatus } from '../status.ts';
 import { sourceShow } from '../trace/source.ts';
 import { recoverJournals } from '../wiki/transaction.ts';
+import type { ProjectFilter } from '../util/projects.ts';
 
 export interface McpOptions {
   root: string;
   allowSource?: boolean;
   allowedProjects?: string[] | null;
   readOnly?: boolean;
+}
+
+function mcpProjectFilter(opts: McpOptions): ProjectFilter {
+  const cfg = loadConfig(opts.root);
+  return {
+    allowedProjects: opts.allowedProjects && opts.allowedProjects.length ? opts.allowedProjects : null,
+    denyProjects: cfg.privacy.denylist_workspaces || [],
+  };
 }
 
 const TOOL_DEFS = [
@@ -106,29 +115,6 @@ function toolsFor(opts: McpOptions): any[] {
   return opts.allowSource ? [...TOOL_DEFS, SOURCE_TOOL] : TOOL_DEFS.slice();
 }
 
-function filterMcpResults(data: any, opts: McpOptions): any {
-  const cfg = loadConfig(opts.root);
-  const deny = cfg.privacy.denylist_workspaces || [];
-  const allowed = opts.allowedProjects && opts.allowedProjects.length ? new Set(opts.allowedProjects) : null;
-  const keep = (r: any) => {
-    const p = r.project;
-    const pid = r.project_id;
-    if (p && deny.includes(p)) return false;
-    if (pid && deny.includes(pid)) return false;
-    if (allowed) {
-      if (!(p && allowed.has(p)) && !(pid && allowed.has(pid))) return false;
-    }
-    return true;
-  };
-  if (data && Array.isArray(data.results)) {
-    const filtered = data.results.filter(keep);
-    const layerCounts: Record<string, number> = { knowledge: 0, memory: 0 };
-    for (const r of filtered) layerCounts[r.layer] = (layerCounts[r.layer] || 0) + 1;
-    return { ...data, layer_counts: layerCounts, results: filtered };
-  }
-  return data;
-}
-
 function normalizeSearchArgs(args: any): any {
   const out: any = { ...args };
   if (Array.isArray(args.tags)) out.tags = args.tags.map(String);
@@ -151,15 +137,15 @@ function normalizeSearchArgs(args: any): any {
 export function callMcpTool(opts: McpOptions, name: string, rawArgs: any): any {
   recoverJournals(opts.root);
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const filter = mcpProjectFilter(opts);
   if (name === 'wiki_search') {
     if (typeof args.query !== 'string') throw new TraceWikiError('USAGE', 'wiki_search requires query string');
-    const data = searchWiki({ root: opts.root, ...normalizeSearchArgs(args) });
-    return filterMcpResults(data, opts);
+    return searchWiki({ root: opts.root, ...normalizeSearchArgs(args), ...filter });
   }
   if (name === 'wiki_recall') {
     if (typeof args.query !== 'string') throw new TraceWikiError('USAGE', 'wiki_recall requires query string');
     const norm = normalizeSearchArgs(args);
-    const data = searchWiki({
+    return searchWiki({
       root: opts.root,
       query: args.query,
       layers: ['memory'],
@@ -170,18 +156,16 @@ export function callMcpTool(opts: McpOptions, name: string, rawArgs: any): any {
       includeDisputed: norm.includeDisputed,
       includeDeprecated: norm.includeDeprecated,
       includeHypothesis: true,
+      ...filter,
     });
-    return filterMcpResults(data, opts);
   }
   if (name === 'wiki_get') {
     if (typeof args.page_id !== 'string') throw new TraceWikiError('USAGE', 'wiki_get requires page_id');
-    const cfg = loadConfig(opts.root);
-    const data = getPage(opts.root, args.page_id, { section: args.section ?? null, maxChars: args.max_chars !== undefined ? Number(args.max_chars) : undefined });
-    const deny = cfg.privacy.denylist_workspaces || [];
-    if ((data.metadata?.project && deny.includes(data.metadata.project)) || (data.metadata?.project_id && deny.includes(data.metadata.project_id))) {
-      throw new TraceWikiError('PROJECT_NOT_ALLOWED', 'page project is denylisted for MCP');
-    }
-    return data;
+    return getPage(opts.root, args.page_id, {
+      section: args.section ?? null,
+      maxChars: args.max_chars !== undefined ? Number(args.max_chars) : undefined,
+      ...filter,
+    });
   }
   if (name === 'wiki_context') {
     if (typeof args.query !== 'string') throw new TraceWikiError('USAGE', 'wiki_context requires query string');
@@ -195,9 +179,9 @@ export function callMcpTool(opts: McpOptions, name: string, rawArgs: any): any {
       includeStale: norm.includeStale,
       includeDisputed: norm.includeDisputed,
       includeDeprecated: norm.includeDeprecated,
+      ...filter,
     };
-    const data = buildContext(ctxOpts);
-    return filterMcpResults(data, opts);
+    return buildContext(ctxOpts);
   }
   if (name === 'wiki_status') {
     return getStatus(opts.root);
@@ -205,7 +189,7 @@ export function callMcpTool(opts: McpOptions, name: string, rawArgs: any): any {
   if (name === 'wiki_source') {
     if (!opts.allowSource) throw new TraceWikiError('TOOL_DISABLED', 'wiki_source is disabled; start MCP with --allow-source to enable');
     if (typeof args.ref !== 'string') throw new TraceWikiError('USAGE', 'wiki_source requires ref');
-    return sourceShow(opts.root, args.ref, { maxChars: args.max_chars !== undefined ? Number(args.max_chars) : undefined });
+    return sourceShow(opts.root, args.ref, { maxChars: args.max_chars !== undefined ? Number(args.max_chars) : undefined, ...filter });
   }
   throw new TraceWikiError('TOOL_NOT_FOUND', `unknown tool: ${name}`);
 }

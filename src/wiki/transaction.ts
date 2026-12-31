@@ -52,6 +52,7 @@ export interface Journal {
   result?: any;
   committed_at?: string;
   git_revision?: string | null;
+  git_error?: string | null;
   finalized_at?: string;
 }
 
@@ -150,8 +151,13 @@ function gitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function gitCommitOperation(root: string, journal: Journal): string | null {
-  if (!gitRepo(root)) return null;
+type GitCommitResult =
+  | { status: 'committed'; revision: string }
+  | { status: 'skipped' }
+  | { status: 'failed'; error: string };
+
+function gitCommitOperation(root: string, journal: Journal): GitCommitResult {
+  if (!gitRepo(root)) return { status: 'skipped' };
   const trailer = `TraceWiki-Operation: ${journal.operation_id}`;
   try {
     const existing = execFileSync('git', ['-C', root, 'log', '--all', '--format=%H', '--fixed-strings', `--grep=${trailer}`, '-1'], {
@@ -159,23 +165,24 @@ function gitCommitOperation(root: string, journal: Journal): string | null {
       env: gitEnv(),
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (existing) return existing.split('\n')[0];
+    if (existing) return { status: 'committed', revision: existing.split('\n')[0] };
   } catch {
     // fallthrough
   }
   const paths = journal.files.map((f) => f.path);
-  if (paths.length === 0) return null;
+  if (paths.length === 0) return { status: 'skipped' };
   try {
     execFileSync('git', ['-C', root, 'add', '-A', '--', ...paths], { env: gitEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
     const status = execFileSync('git', ['-C', root, 'status', '--porcelain', '--', ...paths], { encoding: 'utf8', env: gitEnv() }).trim();
-    if (!status) return null;
+    if (!status) return { status: 'skipped' };
     const message = `tracewiki: ${journal.kind} ${journal.operation_id}\n\n${trailer}\n`;
-    execFileSync('git', ['-C', root, 'commit', '-m', message], { env: gitEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
-    return execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8', env: gitEnv() }).trim();
+    // Limit the commit to this transaction's pathspec so unrelated staged/working tree files are never included.
+    execFileSync('git', ['-C', root, 'commit', '-m', message, '--', ...paths], { env: gitEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
+    return { status: 'committed', revision: execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8', env: gitEnv() }).trim() };
   } catch (err: any) {
     const stderr = err && err.stderr ? String(err.stderr) : '';
-    // Do not abort wiki commit if git history cannot be updated; record warning.
-    return null;
+    const error = (stderr || String(err?.message || err || 'git commit failed')).trim().slice(0, 500);
+    return { status: 'failed', error };
   }
 }
 
@@ -295,8 +302,17 @@ function finalizeJournal(root: string, dir: string, journal: Journal): void {
     writeJournalFile(dir, journal);
   }
   if (journal.state === 'committed') {
-    const gitRev = gitCommitOperation(root, journal);
-    if (gitRev) journal.git_revision = gitRev;
+    const gitRes = gitCommitOperation(root, journal);
+    if (gitRes.status === 'failed') {
+      // Keep the journal in committed state so recovery/doctor can retry Git and report the failure.
+      journal.git_error = gitRes.error;
+      writeJournalFile(dir, journal);
+      return;
+    }
+    if (gitRes.status === 'committed') {
+      journal.git_revision = gitRes.revision;
+      journal.git_error = null;
+    }
     failpoint('after_git');
     reconcileSqlite(root, journal);
     failpoint('before_finalize');
@@ -366,7 +382,71 @@ function recoverAllLocked(root: string): string[] {
   return recovered;
 }
 
+export function listUnfinalizedJournals(root: string): { dir: string; journal: Journal }[] {
+  const base = journalRoot(root);
+  const out: { dir: string; journal: Journal }[] = [];
+  if (!fs.existsSync(base)) return out;
+  for (const opId of fs.readdirSync(base).sort()) {
+    const opPath = path.join(base, opId);
+    if (!fs.statSync(opPath).isDirectory()) continue;
+    for (const rev of fs.readdirSync(opPath).sort()) {
+      const dir = path.join(opPath, rev);
+      const jpath = path.join(dir, 'journal.json');
+      if (!fs.existsSync(jpath)) continue;
+      try {
+        const journal = JSON.parse(fs.readFileSync(jpath, 'utf8'));
+        if (journal && journal.state !== 'finalized') out.push({ dir, journal });
+      } catch {
+        // Corrupt journals are reported by recovery; surface as pending here too.
+        out.push({ dir, journal: { operation_id: opId, state: 'prepared' } as any });
+      }
+    }
+  }
+  return out;
+}
+
+function hasPendingJournals(root: string): boolean {
+  const base = journalRoot(root);
+  if (!fs.existsSync(base)) return false;
+  for (const opId of fs.readdirSync(base).sort()) {
+    const opPath = path.join(base, opId);
+    let st: fs.Stats;
+    try { st = fs.statSync(opPath); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    for (const rev of fs.readdirSync(opPath).sort()) {
+      const jpath = path.join(opPath, rev, 'journal.json');
+      if (!fs.existsSync(jpath)) continue;
+      try {
+        const journal = JSON.parse(fs.readFileSync(jpath, 'utf8'));
+        if (!journal || journal.state !== 'finalized') return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasStaleWriterLock(root: string): boolean {
+  const lockPath = path.join(root, '.tracewiki', 'locks', 'wiki.lock');
+  if (!fs.existsSync(lockPath)) return false;
+  try {
+    const data = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (!data || typeof data.pid !== 'number' || data.pid <= 0) return false;
+    try {
+      process.kill(data.pid, 0);
+      return false;
+    } catch (err: any) {
+      return !!err && err.code === 'ESRCH';
+    }
+  } catch {
+    return false;
+  }
+}
+
 export function recoverJournals(root: string): { recovered: string[] } {
+  // Fast path for read-heavy calls: no pending journal and no stale writer lock means no exclusive lock is needed.
+  if (!hasPendingJournals(root) && !hasStaleWriterLock(root)) return { recovered: [] };
   return withJournalLock(root, () => ({ recovered: recoverAllLocked(root) }));
 }
 
@@ -386,6 +466,7 @@ export interface CommitRequest {
   proposalSha256?: string | null;
   targetPageId?: string | null;
   files: FileChange[];
+  expectedBaseFiles?: BaseFile[];
   result?: any;
 }
 
@@ -395,7 +476,7 @@ function journalIsFinalized(root: string, operationId: string, revision: number)
   return !!j && j.state === 'finalized';
 }
 
-export function commitFileSet(req: CommitRequest): { operation_id: string; applied: boolean; already_applied: boolean; files: JournalEntry[]; git_revision: string | null } {
+export function commitFileSet(req: CommitRequest): { operation_id: string; applied: boolean; already_applied: boolean; files: JournalEntry[]; git_revision: string | null; git_error?: string | null } {
   const { root, operationId, kind, actor, files } = req;
   const revision = req.proposalRevision ?? 1;
   if (journalIsFinalized(root, operationId, revision)) {
@@ -407,15 +488,39 @@ export function commitFileSet(req: CommitRequest): { operation_id: string; appli
     }
     const dir = journalDir(root, operationId, revision);
     const j = readJsonIfExists<Journal>(path.join(dir, 'journal.json'))!;
-    return { operation_id: operationId, applied: false, already_applied: true, files: j.files, git_revision: j.git_revision ?? null };
+    return { operation_id: operationId, applied: false, already_applied: true, files: j.files, git_revision: j.git_revision ?? null, git_error: j.git_error ?? null };
   }
   const lock = acquireWriterLock(root, 5000);
   try {
     recoverAllLocked(root);
-    if (journalIsFinalized(root, operationId, revision)) {
-      const dir = journalDir(root, operationId, revision);
-      const j = readJsonIfExists<Journal>(path.join(dir, 'journal.json'))!;
-      return { operation_id: operationId, applied: false, already_applied: true, files: j.files, git_revision: j.git_revision ?? null };
+    const existingJournalDir = journalDir(root, operationId, revision);
+    if (fs.existsSync(path.join(existingJournalDir, 'journal.json'))) {
+      const existing = readJsonIfExists<Journal>(path.join(existingJournalDir, 'journal.json'));
+      if (existing && (existing.state === 'finalized' || existing.state === 'committed')) {
+        // Committed-but-unfinalized journals (e.g. Git failure) already published their after files.
+        return {
+          operation_id: operationId,
+          applied: false,
+          already_applied: true,
+          files: existing.files,
+          git_revision: existing.git_revision ?? null,
+          git_error: existing.git_error ?? null,
+        };
+      }
+    }
+    // Re-validate base hashes inside the writer lock, after recovery and before any write.
+    if (req.expectedBaseFiles && req.expectedBaseFiles.length > 0) {
+      const changed: BaseFile[] = [];
+      for (const bf of req.expectedBaseFiles) {
+        const cur = baseFileFor(root, bf.path);
+        if (cur.existed !== bf.existed || cur.sha256 !== bf.sha256) changed.push(bf);
+      }
+      if (changed.length > 0) {
+        throw new TraceWikiError('BASE_CONTENT_CHANGED', `base content changed for: ${changed.map((c) => c.path).join(', ')}`, {
+          changed,
+          operation_id: operationId,
+        });
+      }
     }
     // Validate all paths before touching disk.
     const seen = new Set<string>();
@@ -435,14 +540,9 @@ export function commitFileSet(req: CommitRequest): { operation_id: string; appli
 
     const dir = journalDir(root, operationId, revision);
     if (fs.existsSync(path.join(dir, 'journal.json'))) {
-      // Non-finalized existing journal should have been recovered above.
       const existing = readJsonIfExists<Journal>(path.join(dir, 'journal.json'));
       if (existing && existing.state !== 'finalized') {
-        recoverAllLocked(root);
-        const afterRecover = readJsonIfExists<Journal>(path.join(dir, 'journal.json'));
-        if (afterRecover && afterRecover.state === 'finalized') {
-          return { operation_id: operationId, applied: false, already_applied: true, files: afterRecover.files, git_revision: afterRecover.git_revision ?? null };
-        }
+        throw new TraceWikiError('JOURNAL_CONFLICT', `journal already exists for ${operationId}/${revision} in state ${existing.state}`);
       }
     }
     ensureDirSafe(path.join(dir, 'before'), 0o700);
@@ -523,6 +623,7 @@ export function commitFileSet(req: CommitRequest): { operation_id: string; appli
       already_applied: false,
       files: entries,
       git_revision: journal.git_revision ?? null,
+      git_error: journal.git_error ?? null,
     };
   } finally {
     lock.release();

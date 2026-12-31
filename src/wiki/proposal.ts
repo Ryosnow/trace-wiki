@@ -537,14 +537,19 @@ export function checkBaseFiles(root: string, proposal: Proposal): { ok: boolean;
   return { ok: changed.length === 0, changed };
 }
 
-function validateAfterFiles(root: string, proposal: Proposal): void {
-  for (const f of proposal.files) {
+function isProposalPagePath(f: ProposalFile): boolean {
+  return /^wiki\/(knowledge|memory)\/(concepts|guides|entities|syntheses|decisions|pitfalls|playbooks|session-handoffs)\/[a-z0-9-]+\.md$/.test(f.path);
+}
+
+function validateAfterFiles(root: string, proposal: Proposal, files: ProposalFile[] = proposal.files): void {
+  for (const f of files) {
     if (!f.path.startsWith('wiki/')) throw new TraceWikiError('PATH_ESCAPE', `unsafe proposal path: ${f.path}`);
     if (f.path.startsWith('wiki/knowledge/') || f.path.startsWith('wiki/memory/')) {
       if (f.path.endsWith('index.md')) continue;
+      if (f.after === null) continue;
       if (!f.after) continue;
       if (hasDisallowedControlChars(f.after)) throw new TraceWikiError('SCHEMA_INVALID', `proposal page contains disallowed control characters: ${f.path}`);
-      if (!/^wiki\/(knowledge|memory)\/(concepts|guides|entities|syntheses|decisions|pitfalls|playbooks|session-handoffs)\/[a-z0-9-]+\.md$/.test(f.path)) {
+      if (!isProposalPagePath(f)) {
         throw new TraceWikiError('PATH_ESCAPE', `invalid page path in proposal: ${f.path}`);
       }
       const parsed = parseFrontmatter(f.after);
@@ -559,6 +564,16 @@ function validateAfterFiles(root: string, proposal: Proposal): void {
   }
 }
 
+function applyApprovalAttribution(proposal: Proposal, approval: Approval): ProposalFile[] {
+  return proposal.files.map((f) => {
+    if (!isProposalPagePath(f) || f.after === null) return f;
+    const parsed = parseFrontmatter(f.after);
+    parsed.data.approved_by = approval.actor;
+    parsed.data.approval_id = approval.approval_id;
+    return { ...f, after: stringifyFrontmatter(parsed.data, parsed.body) };
+  });
+}
+
 export function applyProposal(root: string, proposalId: string, approvalId: string): any {
   recoverJournals(root);
   let proposal = loadProposal(root, proposalId);
@@ -571,15 +586,10 @@ export function applyProposal(root: string, proposalId: string, approvalId: stri
   validateProposalShape(proposal);
   const approval = loadApproval(root, approvalId);
   validateApproval(approval, proposal);
-  const baseCheck = checkBaseFiles(root, proposal);
-  if (!baseCheck.ok) {
-    throw new TraceWikiError('BASE_CONTENT_CHANGED', `base content changed for: ${baseCheck.changed.map((c) => c.path).join(', ')}`, {
-      changed: baseCheck.changed,
-      proposal_id: proposal.proposal_id,
-    });
-  }
   validateAfterFiles(root, proposal);
-  const files: FileChange[] = proposal.files.map((f) => ({ path: f.path, after: f.after, mode: f.mode }));
+  const attributedFiles = applyApprovalAttribution(proposal, approval);
+  validateAfterFiles(root, proposal, attributedFiles);
+  const files: FileChange[] = attributedFiles.map((f) => ({ path: f.path, after: f.after, mode: f.mode }));
   const result = commitFileSet({
     root,
     operationId: proposal.operation_id,
@@ -592,6 +602,7 @@ export function applyProposal(root: string, proposalId: string, approvalId: stri
     proposalSha256: proposal.proposal_sha256,
     targetPageId: proposal.target_page_id,
     files,
+    expectedBaseFiles: proposal.base_files,
   });
   // Reload proposal in case recovery already marked it applied.
   proposal = loadProposal(root, proposal.proposal_id);
@@ -610,6 +621,7 @@ export function applyProposal(root: string, proposalId: string, approvalId: stri
     proposal_id: proposal.proposal_id,
     operation_id: proposal.operation_id,
     git_revision: result.git_revision,
+    git_error: result.git_error ?? null,
     files: proposal.files.map((f) => f.path),
   };
 }

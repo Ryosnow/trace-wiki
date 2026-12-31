@@ -125,6 +125,10 @@ test('schema rejects layer/type/path/source/auth violations', () => {
   });
   const errs = validatePageData(knowledgeFactNoHuman);
   assert.ok(errs.some((e) => e.includes('user:*')));
+  const halfApproved = basePage({ approved_by: 'user:local', approval_id: null });
+  assert.ok(validatePageData(halfApproved).some((e) => e.includes('approved_by and approval_id')));
+  const bothApproved = basePage({ approved_by: 'user:local', approval_id: 'appr_1234' });
+  assert.deepEqual(validatePageData(bothApproved), []);
   const badPath = validatePagePath(basePage(), 'wiki/knowledge/pitfalls/sqlite-busy-retry.md');
   assert.ok(badPath.length > 0);
   const goodPath = pagePathForId('pitfall:sqlite-busy-retry');

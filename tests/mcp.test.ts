@@ -126,3 +126,104 @@ test('MCP rejects malformed JSON, unknown methods, and enforces allowed project 
   const search = lines[2].result.structuredContent;
   assert.equal(search.results.length, 0);
 });
+
+function findEventForTrace(home: string, traceId: string): any {
+  const base = path.join(home, '.tracewiki/traces/events');
+  let out: any = null;
+  const walk = (d: string) => {
+    if (out || !fs.existsSync(d)) return;
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (p.endsWith('.jsonl') && !out) {
+        for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
+          if (!line.trim()) continue;
+          const ev = JSON.parse(line);
+          if (ev.trace_id === traceId && ev.kind === 'user.message') { out = ev; break; }
+        }
+      }
+    }
+  };
+  walk(base);
+  return out;
+}
+
+function captureProjectTrace(home: string, t: any, cwd: string, text: string, session: string): { traceId: string; ref: string; marker: string } {
+  const src = tempDir(t, 'tracewiki-mcp-src-');
+  const marker = text;
+  const file = writeFixture(src, `${session}.jsonl`, JSON.stringify({
+    type: 'user.message', session_id: session, timestamp: '2026-12-31T08:00:00Z', cwd, text,
+  }) + '\n');
+  const cap = mustCli(home, ['capture', 'import', file, '--agent', 'opencode', '--json']).json();
+  const ev = findEventForTrace(home, cap.trace_id);
+  assert.ok(ev, 'event should exist');
+  return { traceId: cap.trace_id, ref: `trace:${cap.trace_id}#${ev.event_id}`, marker };
+}
+
+test('MCP whitelist and denylist filter search, recall, get, context and source without leaking excluded content', (t) => {
+  const home = initHome(t);
+  rememberApplied(home, 'Alpha project body contains alpha-only-marker for project filtering.', { type: 'decision', project: 'alpha', title: 'Alpha isolation decision' });
+  rememberApplied(home, 'Beta project body contains beta-secret-marker for project filtering.', { type: 'decision', project: 'beta', title: 'Beta isolation decision' });
+  const alphaSource = captureProjectTrace(home, t, '/tmp/alpha', 'remember this: alpha-source-marker for project filtering', 'ses_mcp_alpha');
+  const betaSource = captureProjectTrace(home, t, '/tmp/beta', 'remember this: beta-source-marker for project filtering', 'ses_mcp_beta');
+
+  const buildMessages = () => [
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'wiki_search', arguments: { query: 'project' } } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'wiki_search', arguments: { query: 'secret' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'wiki_recall', arguments: { query: 'project' } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'wiki_context', arguments: { query: 'project', max_chars: 4000 } } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'wiki_get', arguments: { page_id: 'decision:alpha-isolation-decision' } } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'wiki_get', arguments: { page_id: 'decision:beta-isolation-decision' } } },
+    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'wiki_source', arguments: { ref: alphaSource.ref } } },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'wiki_source', arguments: { ref: betaSource.ref } } },
+  ];
+
+  // 1) Whitelist: only alpha is allowed.
+  const out1 = runMcp(home, buildMessages(), ['mcp', 'serve', '--allow-source', '--projects', 'alpha']);
+  const byId1 = new Map(out1.map((m: any) => [m.id, m]));
+  const searchAlpha = byId1.get(1).result.structuredContent;
+  assert.equal(searchAlpha.results.length, 1);
+  assert.equal(searchAlpha.results[0].project, 'alpha');
+  assert.equal(searchAlpha.layer_counts.memory, 1);
+  assert.equal(JSON.stringify(searchAlpha).includes('beta-secret-marker'), false);
+  assert.equal(byId1.get(2).result.structuredContent.results.length, 0);
+  assert.equal(JSON.stringify(byId1.get(2).result).includes('beta-secret-marker'), false);
+  const recallAlpha = byId1.get(3).result.structuredContent;
+  assert.equal(recallAlpha.results.length, 1);
+  assert.equal(JSON.stringify(recallAlpha).includes('beta-secret-marker'), false);
+  const ctxAlpha = byId1.get(4).result.structuredContent;
+  assert.equal(ctxAlpha.results.length, 1);
+  assert.ok(ctxAlpha.text.includes('alpha-only-marker'));
+  assert.equal(ctxAlpha.text.includes('beta-secret-marker'), false);
+  assert.equal(JSON.stringify(ctxAlpha).includes('beta-secret-marker'), false);
+  assert.equal(byId1.get(5).result.isError, false);
+  assert.ok(byId1.get(5).result.structuredContent.excerpt.includes('alpha-only-marker'));
+  assert.equal(byId1.get(6).result.isError, true);
+  assert.match(byId1.get(6).result.content[0].text, /PROJECT_NOT_ALLOWED/);
+  assert.equal(JSON.stringify(byId1.get(6).result).includes('beta-secret-marker'), false);
+  assert.equal(byId1.get(7).result.isError, false);
+  assert.ok(byId1.get(7).result.structuredContent.content.includes('alpha-source-marker'));
+  assert.equal(byId1.get(8).result.isError, true);
+  assert.match(byId1.get(8).result.content[0].text, /PROJECT_NOT_ALLOWED/);
+  assert.equal(JSON.stringify(byId1.get(8).result).includes('beta-source-marker'), false);
+
+  // 2) Denylist: no whitelist, beta is excluded everywhere.
+  mustCli(home, ['config', 'set', 'privacy.denylist_workspaces', '["beta"]']);
+  const out2 = runMcp(home, buildMessages(), ['mcp', 'serve', '--allow-source']);
+  const byId2 = new Map(out2.map((m: any) => [m.id, m]));
+  assert.equal(byId2.get(1).result.structuredContent.results.length, 1);
+  assert.equal(JSON.stringify(byId2.get(1).result).includes('beta-secret-marker'), false);
+  assert.equal(byId2.get(3).result.structuredContent.results.length, 1);
+  assert.equal(JSON.stringify(byId2.get(3).result).includes('beta-secret-marker'), false);
+  const ctxDeny = byId2.get(4).result.structuredContent;
+  assert.equal(ctxDeny.results.length, 1);
+  assert.ok(ctxDeny.text.includes('alpha-only-marker'));
+  assert.equal(ctxDeny.text.includes('beta-secret-marker'), false);
+  assert.equal(byId2.get(6).result.isError, true);
+  assert.match(byId2.get(6).result.content[0].text, /PROJECT_NOT_ALLOWED/);
+  assert.equal(JSON.stringify(byId2.get(6).result).includes('beta-secret-marker'), false);
+  assert.equal(byId2.get(8).result.isError, true);
+  assert.match(byId2.get(8).result.content[0].text, /PROJECT_NOT_ALLOWED/);
+  assert.equal(JSON.stringify(byId2.get(8).result).includes('beta-source-marker'), false);
+  assert.equal(byId2.get(7).result.isError, false);
+});

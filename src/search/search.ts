@@ -9,8 +9,11 @@ import { listPages, readPageFile } from '../wiki/store.ts';
 import type { LoadedPage } from '../wiki/schema.ts';
 import { parseQuery } from './query.ts';
 import { recoverJournals } from '../wiki/transaction.ts';
+import { withReadLock } from '../util/lock.ts';
+import { isProjectAllowed } from '../util/projects.ts';
+import type { ProjectFilter } from '../util/projects.ts';
 
-export interface SearchOptions extends SearchIncludeOpts {
+export interface SearchOptions extends SearchIncludeOpts, ProjectFilter {
   root: string;
   query: string;
   layers?: string[];
@@ -127,6 +130,7 @@ function runRg(root: string, args: string[], paths: string[]): { matches: Map<st
 
 function metadataMatches(page: LoadedPage, opts: SearchOptions): boolean {
   const d = page.data;
+  if (!isProjectAllowed(d.project ?? null, d.project_id ?? null, opts)) return false;
   if (opts.layers && opts.layers.length > 0 && !opts.layers.includes(d.layer)) return false;
   if (opts.types && opts.types.length > 0 && !opts.types.includes(d.type)) return false;
   if (opts.sourceType && d.source_type !== opts.sourceType) return false;
@@ -352,7 +356,7 @@ function performSearchOnce(opts: SearchOptions, attempt: number): SearchResponse
 
 export function searchWiki(opts: SearchOptions): SearchResponse {
   recoverJournals(opts.root);
-  return performSearchOnce(opts, 0);
+  return withReadLock(opts.root, () => performSearchOnce(opts, 0));
 }
 
 export interface ContextOptions extends SearchOptions {
@@ -361,10 +365,15 @@ export interface ContextOptions extends SearchOptions {
 }
 
 export function buildContext(opts: ContextOptions): any {
+  recoverJournals(opts.root);
+  return withReadLock(opts.root, () => buildContextLocked(opts));
+}
+
+function buildContextLocked(opts: ContextOptions): any {
   const maxChars = Math.max(200, Math.min(60000, opts.maxChars ?? (opts.layers && opts.layers.length === 1 && opts.layers[0] === 'memory' ? 6000 : 4000)));
   const searchOpts: SearchOptions = { ...opts, limit: Math.min(10, opts.limit ?? 8) };
   if (!opts.includeHypothesis && opts.excludeHypothesis === undefined) searchOpts.excludeHypothesis = true;
-  const search = searchWiki(searchOpts);
+  const search = performSearchOnce(searchOpts, 0);
   const blocks: string[] = [];
   const results: any[] = [];
   let used = 0;
@@ -453,8 +462,12 @@ function extractSection(body: string, section: string | null): { text: string; s
   return { text: lines.slice(start, end).join('\n').trim(), startLine: start + 1, endLine: end };
 }
 
-export function getPage(root: string, pageIdOrAlias: string, opts: { section?: string | null; maxChars?: number } = {}): any {
+export function getPage(root: string, pageIdOrAlias: string, opts: { section?: string | null; maxChars?: number } & ProjectFilter = {}): any {
   recoverJournals(root);
+  return withReadLock(root, () => getPageLocked(root, pageIdOrAlias, opts));
+}
+
+function getPageLocked(root: string, pageIdOrAlias: string, opts: { section?: string | null; maxChars?: number } & ProjectFilter): any {
   const all = listPages(root, ['knowledge', 'memory']);
   let page = all.find((p) => p.data.id === pageIdOrAlias) || null;
   if (!page) {
@@ -465,6 +478,9 @@ export function getPage(root: string, pageIdOrAlias: string, opts: { section?: s
     page = all.find((p) => String(p.data.title || '').toLowerCase() === pageIdOrAlias.toLowerCase()) || null;
   }
   if (!page) throw new TraceWikiError('NOT_FOUND', `page not found: ${pageIdOrAlias}`);
+  if (!isProjectAllowed(page.data.project ?? null, page.data.project_id ?? null, opts)) {
+    throw new TraceWikiError('PROJECT_NOT_ALLOWED', `page project is not allowed: ${page.data.id}`);
+  }
   const fmEnd = page.raw.split('\n').indexOf('---', 1);
   const fmLines = fmEnd >= 1 ? fmEnd : 0;
   const bodyLineOffset = fmLines + 2; // first body line number in file (1-based approximation)

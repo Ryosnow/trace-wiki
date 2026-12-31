@@ -46,6 +46,29 @@ test('TTL expiry is enforced at query time, lint --fix migrates active -> needs_
   assert.ok(Date.parse(afterDefer.metadata.review_after) > Date.now());
 });
 
+test('review defer requires current ttl_expired state with only ttl_expired reason', (t) => {
+  const home = initHome(t);
+  const p1 = rememberApplied(home, '需要人工复核但没有 TTL 到期的页面。', { type: 'pitfall', project: 'demo', title: 'Needs review without reason' });
+  const slug1 = p1.target_page_id.split(':')[1];
+  const f1 = path.join(home, 'wiki/memory/pitfalls', `${slug1}.md`);
+  fs.writeFileSync(f1, fs.readFileSync(f1, 'utf8').replace(/^status: active$/m, 'status: needs_review'));
+  const bad1 = runCli(home, ['review', 'defer', p1.target_page_id, '--until', '10d', '--reason', 'should fail']);
+  assert.notEqual(bad1.status, 0);
+  assert.match(bad1.stderr, /CANNOT_DEFER/);
+  const got1 = mustCli(home, ['get', p1.target_page_id, '--json']).json();
+  assert.equal(got1.metadata.status, 'needs_review');
+
+  const p2 = rememberApplied(home, '有 ttl_expired reason 但当前尚未到期的页面。', { type: 'pitfall', project: 'demo', title: 'Not currently expired' });
+  const slug2 = p2.target_page_id.split(':')[1];
+  const f2 = path.join(home, 'wiki/memory/pitfalls', `${slug2}.md`);
+  fs.writeFileSync(f2, fs.readFileSync(f2, 'utf8').replace(/^review_reasons: .*$/m, 'review_reasons:\n  - ttl_expired'));
+  const bad2 = runCli(home, ['review', 'defer', p2.target_page_id, '--until', '10d', '--reason', 'should fail']);
+  assert.notEqual(bad2.status, 0);
+  assert.match(bad2.stderr, /CANNOT_DEFER/);
+  const got2 = mustCli(home, ['get', p2.target_page_id, '--json']).json();
+  assert.ok(got2.metadata.review_reasons.includes('ttl_expired'));
+});
+
 test('disputed + expired warnings coexist; symmetric conflict resolution clears both', (t) => {
   const home = initHome(t);
   rememberApplied(home, '采用方案 A，因为吞吐更高。', { type: 'decision', project: 'demo', title: 'Use approach alpha' });

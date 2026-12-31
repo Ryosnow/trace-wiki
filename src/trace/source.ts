@@ -1,8 +1,10 @@
 import { TraceWikiError } from '../util/errors.ts';
 import { openState, closeState } from '../state/db.ts';
 import { rebuildStateFromManifests } from '../capture/capture.ts';
+import { isProjectAllowed } from '../util/projects.ts';
+import type { ProjectFilter } from '../util/projects.ts';
 
-export function sourceShow(root: string, ref: string, opts: { maxChars?: number } = {}): any {
+export function sourceShow(root: string, ref: string, opts: { maxChars?: number } & ProjectFilter = {}): any {
   const maxChars = Math.max(100, Math.min(50000, opts.maxChars ?? 4000));
   const m = /^trace:([A-Za-z0-9_]+)#(evt_[A-Za-z0-9]+)$/.exec(ref.trim());
   if (!m) throw new TraceWikiError('USAGE', 'source ref must look like trace:<trace_id>#evt_<event_id>');
@@ -28,6 +30,10 @@ export function sourceShow(root: string, ref: string, opts: { maxChars?: number 
   let ev: any;
   try { ev = JSON.parse(row.event_json); } catch { throw new TraceWikiError('SOURCE_CORRUPT', 'stored event JSON is corrupt'); }
   if (ev.trace_id !== traceId) throw new TraceWikiError('NOT_FOUND', `event ${eventId} does not belong to trace ${traceId}`);
+  const ws = ev.workspace || {};
+  if (!isProjectAllowed(ws.project_alias ?? ws.project ?? null, ws.project_id ?? null, opts)) {
+    throw new TraceWikiError('PROJECT_NOT_ALLOWED', `source event project is not allowed for MCP: ${eventId}`);
+  }
   const payload = ev.payload || {};
   let body = '';
   if (typeof payload.content === 'string') body = payload.content;

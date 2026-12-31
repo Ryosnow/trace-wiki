@@ -244,6 +244,18 @@ export function validatePageData(data: Record<string, any>, relPath?: string): s
     errors.push('claim_type=decision is only valid for decision pages');
   }
   validateVerifiedTriple(data, errors);
+  const hasApprovedBy = data.approved_by !== null && data.approved_by !== undefined;
+  const hasApprovalId = data.approval_id !== null && data.approval_id !== undefined;
+  if (hasApprovedBy !== hasApprovalId) {
+    errors.push('approved_by and approval_id must be both null or both non-null');
+  }
+  if (hasApprovedBy) {
+    if (typeof data.approved_by !== 'string' || !data.approved_by) errors.push('approved_by must be a non-empty string');
+    else if (!/^(user|agent):/.test(data.approved_by)) errors.push('approved_by must be user:* or agent:*');
+  }
+  if (hasApprovalId && (typeof data.approval_id !== 'string' || !data.approval_id)) {
+    errors.push('approval_id must be a non-empty string');
+  }
   if (data.claim_type === 'fact' && data.layer === 'knowledge') {
     if (typeof data.verified_by !== 'string' || !data.verified_by.startsWith('user:')) {
       errors.push('knowledge fact requires verified_by=user:*');

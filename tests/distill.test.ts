@@ -10,6 +10,9 @@ import { buildPromptProjection, runOnce } from '../src/distill/runner.ts';
 import { openState, closeState } from '../src/state/db.ts';
 import { sha256Hex } from '../src/util/ids.ts';
 import { loadConfig } from '../src/config/config.ts';
+import { reserveBudget, settleBudget, budgetStatus, readLedger } from '../src/distill/budget.ts';
+import { loadEvents, storeCandidates } from '../src/distill/candidates.ts';
+import { getInstallId } from '../src/config/install.ts';
 
 function ev(trace: string, seq: number, kind: string, payload: any, extra: any = {}): any {
   return {
@@ -260,6 +263,123 @@ test('cloud egress is blocked when project is not explicitly allowed; offline_on
   const res2 = runCli(home, ['run', '--once', '--json']);
   assert.notEqual(res2.status, 0);
   assert.match(res2.stderr, /offline_only|local_model/);
+});
+
+test('budget settlement clamps to reservation bounds and appends corrections without overwriting history', (t) => {
+  const home = initHome(t);
+  const cfg = loadConfig(home);
+  const r1 = reserveBudget(home, cfg, { provider: 'test', model: 'm', input_tokens_bound: 100, output_tokens_bound: 50, run_id: 'run_a' });
+  assert.equal(r1.ok, true);
+  if (!r1.ok) return;
+  const s1 = settleBudget(home, cfg, r1.reservation, { input_tokens: 10, output_tokens: 5 } as any);
+  assert.equal(s1.type, 'settlement');
+  assert.equal(s1.total_tokens, 15);
+  const s2 = settleBudget(home, cfg, r1.reservation, { input_tokens: 20, output_tokens: 8, total_tokens: 28, cost_usd: null });
+  assert.equal(s2.type, 'correction');
+  assert.equal(s2.total_tokens, 28);
+  const rows = readLedger(home).filter((e) => e.reservation_id === r1.reservation.reservation_id);
+  assert.deepEqual(rows.map((e) => e.type), ['reservation', 'settlement', 'correction']);
+  assert.equal(rows[1].total_tokens, 15); // historical settlement row is preserved
+  assert.equal(rows[2].total_tokens, 28);
+  assert.equal(budgetStatus(home, cfg).daily_used, 28);
+  // A later correction exceeding the reservation upper bound is clamped.
+  const s3 = settleBudget(home, cfg, r1.reservation, { input_tokens: 999, output_tokens: 999, total_tokens: 99999, cost_usd: null });
+  assert.equal(s3.type, 'correction');
+  assert.equal(s3.input_tokens, 100);
+  assert.equal(s3.output_tokens, 50);
+  assert.equal(s3.total_tokens, 150);
+  assert.equal(budgetStatus(home, cfg).daily_used, 150);
+  // Unknown usage settlement uses reservation bounds.
+  const r2 = reserveBudget(home, cfg, { provider: 'test', model: 'm', input_tokens_bound: 20, output_tokens_bound: 10, run_id: 'run_b' });
+  assert.equal(r2.ok, true);
+  if (!r2.ok) return;
+  const s4 = settleBudget(home, cfg, r2.reservation, null);
+  assert.equal(s4.total_tokens, 30);
+  assert.equal(s4.unknown_usage, true);
+  assert.equal(budgetStatus(home, cfg).daily_used, 180);
+});
+
+test('repair settlement uses total_tokens fallback and stays within reservation bound', async (t) => {
+  const home = initHome(t);
+  const cap = capturePinTrace(home, t);
+  const userEvent = cap.events.find((e) => e.kind === 'user.message');
+  let calls = 0;
+  const provider = {
+    name: 'usage-provider',
+    async call(req: any) {
+      calls++;
+      if (calls === 1) return { text: 'not valid json', usage: { input_tokens: 11, output_tokens: 3 } };
+      return { text: JSON.stringify(validPlan(cap.traceId, userEvent.event_id)), usage: { input_tokens: 13, output_tokens: 4 } };
+    },
+  };
+  delete process.env.TRACEWIKI_FAKE_RESPONSE;
+  process.env.TRACEWIKI_FAKE_PROVIDER = '1';
+  let result: any;
+  try {
+    result = await runOnce(home, { provider });
+  } finally {
+    delete process.env.TRACEWIKI_FAKE_PROVIDER;
+  }
+  assert.equal(calls, 2);
+  assert.equal(result.llm_calls, 2);
+  assert.equal(result.proposals_created, 1);
+  const ledger = readLedger(home);
+  const reservations = new Map(ledger.filter((e) => e.type === 'reservation').map((e) => [e.reservation_id, e]));
+  const settlements = ledger.filter((e) => e.type === 'settlement' || e.type === 'correction');
+  assert.equal(settlements.length, 2);
+  assert.deepEqual(settlements.map((e) => e.total_tokens), [14, 17]);
+  for (const s of settlements) {
+    const r: any = reservations.get(s.reservation_id);
+    assert.ok(r);
+    assert.equal(s.total_tokens, s.input_tokens + s.output_tokens);
+    assert.ok(s.total_tokens <= r.total_tokens_bound);
+    assert.ok(s.input_tokens <= r.input_tokens_bound);
+    assert.ok(s.output_tokens <= r.output_tokens_bound);
+  }
+});
+
+test('cloud egress skips unauthorised project candidates and still processes later approved projects', async (t) => {
+  const home = initHome(t);
+  const makeTrace = (cwd: string, session: string, file: string) => {
+    const src = tempDir(t, 'tracewiki-cloud-src-');
+    const p = writeFixture(src, file, JSON.stringify({
+      type: 'user.message', session_id: session, timestamp: '2026-12-31T08:00:00Z', cwd,
+      text: 'remember this: busy_timeout works for sqlite lock',
+    }) + '\n');
+    mustCli(home, ['capture', 'import', p, '--agent', 'opencode', '--json']);
+  };
+  makeTrace('/tmp/project-blocked', 'ses_cloud_blocked', 'a.jsonl');
+  makeTrace('/tmp/project-allowed', 'ses_cloud_allowed', 'b.jsonl');
+  const events = loadEvents(home);
+  const allowedEvent = events.find((e) => e.workspace?.project_alias === 'project-allowed')!;
+  const blockedEvent = events.find((e) => e.workspace?.project_alias === 'project-blocked')!;
+  assert.ok(allowedEvent && blockedEvent);
+  const installId = getInstallId(home);
+  const built = buildCandidates(events, { installId });
+  const blockedCand = built.find((c) => c.workspace?.project_alias === 'project-blocked')!;
+  const allowedCand = built.find((c) => c.workspace?.project_alias === 'project-allowed')!;
+  assert.ok(blockedCand && allowedCand);
+  storeCandidates(home, built);
+  const db = openState(home);
+  try {
+    db.prepare('UPDATE candidates SET created_at = ? WHERE candidate_id = ?').run('2026-12-31T00:00:00Z', blockedCand.candidate_id);
+    db.prepare('UPDATE candidates SET created_at = ? WHERE candidate_id = ?').run('2026-12-31T00:00:01Z', allowedCand.candidate_id);
+  } finally { closeState(db); }
+  mustCli(home, ['config', 'set', 'privacy.allowed_project_ids', JSON.stringify([allowedEvent.workspace.project_id])]);
+  const plan = validPlan(String(allowedCand.trace_id), allowedEvent.event_id);
+  const provider = {
+    name: 'cloud-e2e-test-provider',
+    async call(req: any) {
+      return { text: JSON.stringify(plan), usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, cost_usd: 0 } };
+    },
+  };
+  delete process.env.TRACEWIKI_FAKE_PROVIDER;
+  delete process.env.TRACEWIKI_FAKE_RESPONSE;
+  const res = await runOnce(home, { provider });
+  assert.equal(res.llm_calls, 1);
+  assert.equal(res.proposals_created, 1);
+  assert.ok(res.errors.some((e: any) => e.code === 'PROJECT_NOT_ALLOWED_FOR_CLOUD' && e.candidate_id === blockedCand.candidate_id));
+  assert.equal(res.errors.some((e: any) => e.code === 'PROJECT_NOT_ALLOWED_FOR_CLOUD' && e.candidate_id === allowedCand.candidate_id), false);
 });
 
 test('prompt projection redacts secrets before provider request and system prompt marks data untrusted', async (t) => {
